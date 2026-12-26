@@ -32,6 +32,9 @@
 #include <SDL3/SDL_main.h>
 
 #include "host.h"
+#ifdef EIDOS_SWITCH_NATIVE_GPU
+#include "switch/native_gpu_bridge.h"
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Handles                                                             */
@@ -319,7 +322,11 @@ u32 w2c_env_SDL_CreateWindow(struct w2c_env *e, u32 title, u32 w, u32 h, u64 fla
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 #endif
+#ifdef EIDOS_SWITCH_NATIVE_GPU
+    return handle_of(switch_native_create_window((const char *)M(title), (int)w, (int)h, (SDL_WindowFlags)flags));
+#else
     return handle_of(SDL_CreateWindow((const char *)M(title), (int)w, (int)h, (SDL_WindowFlags)flags));
+#endif
 }
 
 void w2c_env_SDL_DestroyWindow(struct w2c_env *e, u32 w)
