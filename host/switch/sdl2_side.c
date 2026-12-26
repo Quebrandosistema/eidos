@@ -45,6 +45,23 @@ static SDL_Thread *perf_thread;
 static int perf_stop, perf_attempted;
 static uint64_t perf_frames, perf_last, perf_swap_sum;
 static uint32_t perf_ticks[10], perf_size;
+static Result perf_error, perf_sm_restore, perf_limit_error;
+static const char *perf_stage = "not-started";
+static int64_t perf_sessions_used = -1, perf_sessions_limit = -1;
+
+/* Query only this process resources; never change clocks or system settings. */
+static Handle perf_session_info(void)
+{
+    uint64_t raw = 0;
+    perf_sessions_used = perf_sessions_limit = -1;
+    Result rc = svcGetInfo(&raw, InfoType_ResourceLimit, INVALID_HANDLE, 0);
+    if (R_FAILED(rc)) rc = svcGetInfo(&raw, InfoType_ResourceLimit, CUR_PROCESS_HANDLE, 0);
+    if (R_FAILED(rc)) return INVALID_HANDLE;
+    Handle limit = (Handle)raw;
+    (void)svcGetResourceLimitCurrentValue(&perf_sessions_used, limit, LimitableResource_Sessions);
+    (void)svcGetResourceLimitLimitValue(&perf_sessions_limit, limit, LimitableResource_Sessions);
+    return limit;
+}
 
 static volatile NxFpsBlock *perf_find(void)
 {
@@ -57,17 +74,40 @@ static volatile NxFpsBlock *perf_find(void)
     return NULL;
 }
 
-static Result perf_connect(void)
+static Result perf_connect(int early)
 {
     Handle port = INVALID_HANDLE, memory = INVALID_HANDLE;
+    int released_sm = 0;
+    perf_stage = "port";
     Result rc = svcConnectToNamedPort(&port, "SaltySD");
-    if (R_FAILED(rc)) return rc;
+    if (R_FAILED(rc)) {
+        Handle limit = perf_session_info();
+        if (rc == 0x10801 && limit != INVALID_HANDLE &&
+            perf_sessions_limit > 0 && perf_sessions_used >= perf_sessions_limit) {
+            if (envIsSyscallHinted(0x7E)) {
+                perf_limit_error = svcSetResourceLimitLimitValue(limit, LimitableResource_Sessions,
+                                                                 perf_sessions_limit + 1);
+                if (R_SUCCEEDED(perf_limit_error)) rc = svcConnectToNamedPort(&port, "SaltySD");
+            }
+            /* Release the SM session only during initial startup, before SDL and
+             * networking threads exist, then restore it on every exit path. */
+            if (R_FAILED(rc) && early && perf_sessions_limit == 1) {
+                smExit();
+                released_sm = 1;
+                rc = svcConnectToNamedPort(&port, "SaltySD");
+            }
+        }
+        if (limit != INVALID_HANDLE) svcCloseHandle(limit);
+    }
+    if (R_FAILED(rc)) goto done;
     Service s = {0};
     s.session = port;
     if (!perf_page) {
+        perf_stage = "get-shared-handle";
         rc = serviceDispatch(&s, 7, .in_send_pid = true,
                              .out_handle_attrs = {SfOutHandleAttr_HipcCopy}, .out_handles = &memory);
         if (R_SUCCEEDED(rc)) {
+            perf_stage = "map-shared-page";
             shmemLoadRemote(&perf_mem, memory, 0x1000, Perm_Rw);
             rc = shmemMap(&perf_mem);
             if (R_SUCCEEDED(rc)) perf_page = shmemGetAddr(&perf_mem);
@@ -77,11 +117,14 @@ static Result perf_connect(void)
     if (perf_page) {
         perf_block = perf_find();
         if (!perf_block) {
-            uint64_t bytes = sizeof(NxFpsBlock), offset = 0;
+            perf_stage = "allocate-fps-block";
+            uint64_t bytes = (sizeof(NxFpsBlock) + 6u) & ~3u, offset = 0;
             rc = serviceDispatchInOut(&s, 6, bytes, offset, .in_send_pid = true);
+            if (offset <= 0x1000) offset = (offset + 3u) & ~3u;
             if (R_SUCCEEDED(rc) && offset <= 0x1000 - sizeof(NxFpsBlock)) {
                 NxFpsBlock *b = (NxFpsBlock *)(perf_page + offset);
                 memset(b, 0, sizeof *b);
+                b->api = 2;
                 b->magic = 0x465053;
                 perf_block = b;
             }
@@ -90,6 +133,11 @@ static Result perf_connect(void)
     uint64_t zero = 0;
     (void)serviceDispatchIn(&s, 0, zero, .in_send_pid = true);
     svcCloseHandle(port);
+    if (perf_block) { perf_stage = "connected"; rc = 0; }
+    else if (R_SUCCEEDED(rc)) perf_stage = "missing-fps-block";
+done:
+    if (released_sm) perf_sm_restore = smInitialize();
+    perf_error = rc;
     return rc;
 }
 
@@ -104,13 +152,13 @@ static int perf_worker(void *unused)
     unsigned log_count = 0;
     uint8_t fps = 0;
     FILE *log = fopen("sdmc:/switch/eidos/eidos_perf.csv", "w");
-    if (log) fputs("seconds,present_fps,recent_frame_ms,swap_ms,saltynx_connected,width,height\n", log);
+    if (log) fputs("seconds,present_fps,recent_frame_ms,swap_ms,saltynx_connected,width,height,saltynx_stage,saltynx_result,sessions_used,sessions_limit,limit_result,sm_restore_result\n", log);
     const uint64_t start = sample;
     while (!__atomic_load_n(&perf_stop, __ATOMIC_ACQUIRE)) {
         uint64_t now = armGetSystemTick();
         if ((!perf_block || perf_block->magic != 0x465053) && now >= retry) {
             perf_block = perf_find();
-            if (!perf_block) (void)perf_connect();
+            if (!perf_block) (void)perf_connect(0);
             retry = now + freq;
         }
         uint64_t frames = __atomic_load_n(&perf_frames, __ATOMIC_ACQUIRE);
@@ -129,12 +177,14 @@ static int perf_worker(void *unused)
             double rate = (double)n * freq / (now - sample);
             fps = (uint8_t)(rate > 255 ? 255 : rate + 0.5);
             if (log && (++log_count % 5 == 0)) {
-                fprintf(log, "%.2f,%.2f,%.3f,%.3f,%d,%u,%u\n",
+                fprintf(log, "%.2f,%.2f,%.3f,%.3f,%d,%u,%u,%s,0x%08x,%lld,%lld,0x%08x,0x%08x\n",
                         (double)(now-start)/freq, rate,
                         count ? (double)total*1000.0/(freq*(double)count) : 0.0,
                         n ? (double)(swap-old_swap)*1000.0/(freq*(double)n) : 0.0,
                         perf_block && perf_block->magic == 0x465053,
-                        size >> 16, size & 0xffffu);
+                        size >> 16, size & 0xffffu, perf_stage, (unsigned)perf_error,
+                        (long long)perf_sessions_used, (long long)perf_sessions_limit,
+                        (unsigned)perf_limit_error, (unsigned)perf_sm_restore);
                 fflush(log);
             }
             old_frames = frames; old_swap = swap; sample = now;
@@ -190,7 +240,12 @@ static void perf_shutdown(void)
         __atomic_store_n(&perf_stop, 1, __ATOMIC_RELEASE);
         SDL_WaitThread(perf_thread, NULL);
         perf_thread = NULL;
+    } else if (perf_page) {
+        if (perf_block) perf_block->active = 0;
+        shmemClose(&perf_mem);
+        perf_page = NULL; perf_block = NULL;
     }
+    perf_attempted = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -205,6 +260,8 @@ int sw2_init(void)
         return 1;
     }
     if (!sockets) {
+        /* Try once before SDL creates its worker threads. */
+        (void)perf_connect(1);
         /* BSD sockets (host/net.c: multiplayer, Mystery Gift) need the
          * system's socket service started first */
         sockets = 1;
@@ -247,8 +304,15 @@ void sw2_display_size(int *w, int *h, int *refresh)
         m.h = 720;
         m.refresh_rate = 60;
     }
-    *w = m.w;
-    *h = m.h;
+    /* Optional fixed 540p output. Remove the marker to restore 720p. */
+    static int low = -1;
+    if (low < 0) {
+        FILE *flag = fopen("sdmc:/switch/eidos/render_540p.txt", "r");
+        low = flag != NULL;
+        if (flag) fclose(flag);
+    }
+    *w = low ? 960 : 1280;
+    *h = low ? 540 : 720;
     *refresh = m.refresh_rate > 0 ? m.refresh_rate : 60;
 }
 
@@ -256,13 +320,13 @@ void *sw2_window_create(const char *title, int w, int h)
 {
     int rate;
 
-    /* the Switch's window is its whole screen (1280x720 handheld,
-     * 1920x1080 docked), whatever size is asked for */
-    (void)w;
-    (void)h;
+    /* The devkitPro SDL2 Switch driver allocates its native EGL surface at
+     * the requested window dimensions. Desktop fullscreen instead selects
+     * the driver's 1920x1080 default, even on a handheld. A fixed window
+     * covers the native layer without forcing the desktop display mode. */
     sw2_display_size(&w, &h, &rate);
     return SDL_CreateWindow(title, SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, w, h,
-                            SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+                            SDL_WINDOW_OPENGL);
 }
 
 void sw2_window_destroy(void *win) { SDL_DestroyWindow((SDL_Window *)win); }
