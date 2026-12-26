@@ -106,7 +106,7 @@ jobs:
           }
           int main(void) {
               remove("sdmc:/switch/deko3d_probe.log");
-              logline("Deko3D diagnostic 3.0: applet type %d", (int)appletGetAppletType());
+              logline("Deko3D diagnostic 4.0: applet type %d", (int)appletGetAppletType());
               SDL_SetLogOutputFunction(log_sdl, NULL);
               SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
               SDL_Window *window = NULL;
@@ -116,9 +116,25 @@ jobs:
               if (!preflight()) { logline("GPU service initialization failed"); return 1; }
               logline("SDL_Init");
               if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) goto end;
-              logline("SDL_CreateWindow");
-              window = SDL_CreateWindow("Deko3D probe v3", 1280, 720, 0);
+              logline("SDL_CreateWindowWithProperties (external graphics context)");
+              SDL_PropertiesID props = SDL_CreateProperties();
+              if (!props) goto end;
+              if (!SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Deko3D probe v4") ||
+                  !SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, 1280) ||
+                  !SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, 720) ||
+                  !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_EXTERNAL_GRAPHICS_CONTEXT_BOOLEAN, true)) {
+                  SDL_DestroyProperties(props); goto end;
+              }
+              window = SDL_CreateWindowWithProperties(props);
+              SDL_DestroyProperties(props);
               if (!window) goto end;
+              SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+              NWindow *native = nwindowGetDefault();
+              logline("Window flags=0x%llx slots=0x%llx", (unsigned long long)flags, native ? (unsigned long long)native->slots_configured : 0ULL);
+              if (!native || !nwindowIsValid(native) || (flags & SDL_WINDOW_OPENGL) || native->slots_configured) {
+                  SDL_SetError("Native window not exclusively available to Deko3D");
+                  goto end;
+              }
               logline("SDL_CreateGPUDevice (debug)");
               gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, true, "deko3d");
               if (!gpu) goto end;
@@ -196,8 +212,8 @@ jobs:
             cmake --build probe-build --parallel 2
             elf=$(find probe-build -maxdepth 2 -type f \( -name deko3d_probe -o -name deko3d_probe.elf \) -print -quit)
             test -n "$elf"
-            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic v3" "Eidos experiment" "3.0" /work/results/deko3d.nacp
-            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe_v3.nro --nacp=/work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic v4" "Eidos experiment" "4.0" /work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe_v4.nro --nacp=/work/results/deko3d.nacp
             cp "$elf" /work/results/deko3d_probe.elf
             "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm" -n "$elf" > /work/results/deko3d_probe.symbols.txt
             cp sdl3-nx/LICENSE.txt /work/results/SDL-LICENSE.txt
@@ -206,7 +222,7 @@ jobs:
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: switch-deko3d-diagnostic-v3
+          name: switch-deko3d-diagnostic-v4
           path: results/
           if-no-files-found: error
 
