@@ -22,10 +22,11 @@ jobs:
         run: |
           cat > probe/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.16)
-          project(switch_driver_probe C)
+          project(switch_driver_probe C CXX)
           find_package(SDL3 CONFIG REQUIRED)
           add_executable(deko3d_probe main.c)
           target_link_libraries(deko3d_probe PRIVATE SDL3::SDL3)
+          set_target_properties(deko3d_probe PROPERTIES LINKER_LANGUAGE CXX)
           EOF
           cat > probe/main.c <<'EOF'
           #include <SDL3/SDL.h>
@@ -80,16 +81,21 @@ jobs:
       - name: Build SDL3 and homebrew probe
         run: |
           docker run --rm -v "$PWD:/work" -w /work devkitpro/devkita64:latest bash -euc '
-            dkp-pacman -S --needed --noconfirm switch-deko3d switch-mesa
+            dkp-pacman -S --needed --noconfirm switch-dev switch-mesa
+            if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
+              apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
+            fi
             cmake -S sdl3-nx -B sdl-build -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
               -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON \
               -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_VULKAN=OFF
             cmake --build sdl-build --parallel 2
             cmake --install sdl-build --prefix /work/sdl-prefix
+            sdl_config=$(find /work/sdl-prefix -type f \( -name SDL3Config.cmake -o -name sdl3-config.cmake \) -print -quit)
+            test -n "$sdl_config"
             cmake -S probe -B probe-build -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
-              -DCMAKE_PREFIX_PATH=/work/sdl-prefix -DCMAKE_BUILD_TYPE=Release
+              -DSDL3_DIR="$(dirname "$sdl_config")" -DCMAKE_BUILD_TYPE=Release
             cmake --build probe-build --parallel 2
             elf=$(find probe-build -maxdepth 2 -type f \( -name deko3d_probe -o -name deko3d_probe.elf \) -print -quit)
             test -n "$elf"
@@ -119,13 +125,13 @@ jobs:
         working-directory: nxvk
         run: |
           make CONTAINER=docker IMAGE=nxvk image
-          make CONTAINER=docker IMAGE=nxvk gl
+          sudo make CONTAINER=docker IMAGE=nxvk gl
           test -s switch/build/pkg/lib/libnvk.a
           test -s switch/build/pkg/lib/libnvk_gl.a
       - name: Build upstream Vulkan and Zink diagnostics
         working-directory: nxvk
         run: |
-          make CONTAINER=docker IMAGE=nxvk nro APP=nvk_vi_swapchain
+          sudo make CONTAINER=docker IMAGE=nxvk nro APP=nvk_vi_swapchain
           docker run --rm -v "$PWD:/work" -w /work \
             -e CROSS_BUILD=/work/switch/build/cross-zink \
             nxvk bash switch/build/build-nro.sh gl_tri
