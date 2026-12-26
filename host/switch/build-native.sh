@@ -19,6 +19,10 @@ HERE=$ROOT/host/switch
 DKA=$DEVKITPRO/devkitA64/bin/aarch64-none-elf
 PORT=$DEVKITPRO/portlibs/switch
 JOBS=${JOBS:-8}
+NXVK_ROOT=${NXVK_ROOT:-$ROOT/native-nxvk}
+NVK_LIB=$NXVK_ROOT/switch/build/pkg/lib
+test -s "$NVK_LIB/libnvk.a"
+test -s "$NVK_LIB/libnvk_support.a"
 mkdir -p $OUT/game $OUT/host
 
 ARCH="-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE"
@@ -67,11 +71,15 @@ done
 
 # 4. Link actual SDL3, never the SDL2 compatibility layer.
 export PKG_CONFIG_PATH="$SDL3_PREFIX/lib/pkgconfig:$SDL3_PREFIX/lib64/pkgconfig:$PORT/lib/pkgconfig"
-LIBS=$(pkg-config --libs --static sdl3)
+LIBS=$(pkg-config --libs --static sdl3 | sed 's/-lvulkan_nouveau//g')
+# The proven NXVK static driver provides the Vulkan ICD entry point.
+$DKA-gcc -O2 $ARCH -ffunction-sections -fdata-sections -D__SWITCH__ -D_GNU_SOURCE -D_DEFAULT_SOURCE \
+    -I$DEVKITPRO/libnx/include -I$PORT/include -c "$NXVK_ROOT/switch/smoke/nvk_compat.c" -o "$OUT/host/nvk_compat.o"
+NVK_LIBS="-L$NVK_LIB -Wl,--whole-archive -lnvk -Wl,--no-whole-archive -lnvk_support -lz -lexpat -Wl,-u,vk_icdGetInstanceProcAddr"
 $DKA-gcc -specs=$DEVKITPRO/libnx/switch.specs $ARCH -Wl,--gc-sections -Wl,-Map,$OUT/eidos.map \
     -o $OUT/eidos_native_gpu.elf $OUT/game/*.o $OUT/host/*.o \
-    -L$SDL3_PREFIX/lib -L$PORT/lib -Wl,--start-group $LIBS -Wl,--end-group -L$DEVKITPRO/libnx/lib -lnx -lstdc++ -lm 2> $OUT/link.log \
-    || { grep -o "undefined reference to .*" $OUT/link.log | sort | uniq -c | sort -rn | head -40; exit 1; }
+    -L$SDL3_PREFIX/lib -L$PORT/lib -Wl,--start-group $LIBS $NVK_LIBS -Wl,--end-group -L$DEVKITPRO/libnx/lib -lnx -lstdc++ -lm 2> $OUT/link.log \
+    || { cat "$OUT/link.log"; exit 1; }
 $DEVKITPRO/tools/bin/nacptool --create "eidos native GPU (experimental)" "Project Holon" "${EIDOS_VERSION:-0.2.4}" $OUT/eidos.nacp
 $DEVKITPRO/tools/bin/elf2nro $OUT/eidos_native_gpu.elf $OUT/eidos_native_gpu.nro --nacp=$OUT/eidos.nacp \
     --icon=$HERE/icon.jpg
