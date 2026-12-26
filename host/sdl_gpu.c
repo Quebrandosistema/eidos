@@ -26,6 +26,9 @@
 #include <string.h>
 #include <SDL3/SDL.h>
 #include "host.h"
+#ifdef EIDOS_SWITCH_NATIVE_GPU
+#include "switch/native_gpu_bridge.h"
+#endif
 
 #define H(h) host_handle_ptr(h)
 #define OBJ(p) host_handle_of((void *)(p))
@@ -134,7 +137,11 @@ static void blit_region(SDL_GPUBlitRegion *o, const WBlitRegion *w)
 u32 w2c_env_SDL_CreateGPUDevice(struct w2c_env *e, u32 formats, u32 debug, u32 name)
 {
     (void)e;
+#ifdef EIDOS_SWITCH_NATIVE_GPU
+    return OBJ(switch_native_create_device(formats, debug != 0, (const char *)M(name, 1)));
+#else
     return OBJ(SDL_CreateGPUDevice(formats, debug != 0, (const char *)M(name, 1)));
+#endif
 }
 
 void w2c_env_SDL_DestroyGPUDevice(struct w2c_env *e, u32 dev)
@@ -168,7 +175,11 @@ u32 w2c_env_SDL_GetGPUDeviceDriver(struct w2c_env *e, u32 dev)
 u32 w2c_env_SDL_GetGPUShaderFormats(struct w2c_env *e, u32 dev)
 {
     (void)e;
+#ifdef EIDOS_SWITCH_NATIVE_GPU
+    return switch_native_shader_formats((SDL_GPUDevice *)H(dev));
+#else
     return SDL_GetGPUShaderFormats((SDL_GPUDevice *)H(dev));
+#endif
 }
 
 #ifdef __PS4__
@@ -331,7 +342,11 @@ u32 w2c_env_SDL_CreateGPUShader(struct w2c_env *e, u32 dev, u32 info)
     ci.num_storage_buffers = w->num_storage_buffers;
     ci.num_uniform_buffers = w->num_uniform_buffers;
     ci.props = w->props;
+#ifdef EIDOS_SWITCH_NATIVE_GPU
+    return OBJ(switch_native_create_shader((SDL_GPUDevice *)H(dev), &ci));
+#else
     return OBJ(SDL_CreateGPUShader((SDL_GPUDevice *)H(dev), &ci));
+#endif
 }
 
 u32 w2c_env_SDL_CreateGPUGraphicsPipeline(struct w2c_env *e, u32 dev, u32 info)
