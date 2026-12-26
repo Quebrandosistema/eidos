@@ -23,6 +23,21 @@ jobs:
           git clone --depth 1 --branch switch-sdl3-deko3d https://github.com/nx-mod/sdl3-nx.git sdl3-nx
           mkdir -p results probe
           git -C sdl3-nx rev-parse HEAD > results/sdl3-nx-revision.txt
+      - name: Apply conservative Deko3D swapchain configuration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('sdl3-nx/src/gpu/deko3d/SDL_gpu_deko3d.c')
+          s = p.read_text()
+          old = 'data->numImages = 3; // what Horizon gives anyway; the GPU never waits for an image while one is shown'
+          assert s.count(old) == 1, 'unexpected SDL swapchain source'
+          s = s.replace(old, 'data->numImages = 2; // conservative double buffering for diagnostic')
+          old = 'DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression | DkImageFlags_Usage2DEngine; // blit target'
+          assert s.count(old) == 1, 'unexpected SDL image flags'
+          s = s.replace(old, 'DkImageFlags_UsageRender | DkImageFlags_UsagePresent; // uncompressed presentation diagnostic')
+          p.write_text(s)
+          PY
+          git -C sdl3-nx diff > results/sdl3-swapchain.patch
       - name: Create GPU clear diagnostic
         run: |
           cat > probe/CMakeLists.txt <<'EOF'
@@ -32,7 +47,7 @@ jobs:
           add_executable(deko3d_probe main.c)
           target_link_libraries(deko3d_probe PRIVATE SDL3::SDL3)
           set_target_properties(deko3d_probe PROPERTIES LINKER_LANGUAGE CXX)
-          target_link_options(deko3d_probe PRIVATE "-Wl,-Map=/work/results/deko3d_probe.map")
+          target_link_options(deko3d_probe PRIVATE "-Wl,-Map=/work/results/deko3d_probe.map" "-Wl,--wrap=nwindowSetDimensions" "-Wl,--wrap=nwindowConfigureBuffer")
           EOF
           cat > probe/main.c <<'EOF'
           #include <SDL3/SDL.h>
@@ -52,6 +67,21 @@ jobs:
               fflush(f);
               fsync(fileno(f));
               fclose(f);
+          }
+          /* Instrument both libnx calls that can cause dkSwapchainCreate to fail. */
+          Result __real_nwindowSetDimensions(NWindow *nw, u32 width, u32 height);
+          Result __real_nwindowConfigureBuffer(NWindow *nw, s32 slot, NvGraphicBuffer *buf);
+          Result __wrap_nwindowSetDimensions(NWindow *nw, u32 width, u32 height) {
+              logline("nwindowSetDimensions %ux%u slots=0x%llx", (unsigned)width, (unsigned)height, nw ? (unsigned long long)nw->slots_configured : 0ULL);
+              Result rc = __real_nwindowSetDimensions(nw, width, height);
+              logline("nwindowSetDimensions result=0x%08x", (unsigned)rc);
+              return rc;
+          }
+          Result __wrap_nwindowConfigureBuffer(NWindow *nw, s32 slot, NvGraphicBuffer *buf) {
+              logline("nwindowConfigureBuffer slot=%d nvmap=%u offset=%u size=%u stride=%u", (int)slot, (unsigned)buf->nvmap_id, (unsigned)buf->planes[0].offset, (unsigned)buf->total_size, (unsigned)buf->stride);
+              Result rc = __real_nwindowConfigureBuffer(nw, slot, buf);
+              logline("nwindowConfigureBuffer slot=%d result=0x%08x", (int)slot, (unsigned)rc);
+              return rc;
           }
           static void SDLCALL log_sdl(void *userdata, int category, SDL_LogPriority priority, const char *message) {
               (void)userdata;
@@ -76,7 +106,7 @@ jobs:
           }
           int main(void) {
               remove("sdmc:/switch/deko3d_probe.log");
-              logline("Deko3D diagnostic 2.0: applet type %d", (int)appletGetAppletType());
+              logline("Deko3D diagnostic 3.0: applet type %d", (int)appletGetAppletType());
               SDL_SetLogOutputFunction(log_sdl, NULL);
               SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
               SDL_Window *window = NULL;
@@ -87,7 +117,7 @@ jobs:
               logline("SDL_Init");
               if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) goto end;
               logline("SDL_CreateWindow");
-              window = SDL_CreateWindow("Deko3D probe v2", 1280, 720, 0);
+              window = SDL_CreateWindow("Deko3D probe v3", 1280, 720, 0);
               if (!window) goto end;
               logline("SDL_CreateGPUDevice (debug)");
               gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, true, "deko3d");
@@ -166,8 +196,8 @@ jobs:
             cmake --build probe-build --parallel 2
             elf=$(find probe-build -maxdepth 2 -type f \( -name deko3d_probe -o -name deko3d_probe.elf \) -print -quit)
             test -n "$elf"
-            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic v2" "Eidos experiment" "2.0" /work/results/deko3d.nacp
-            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe_v2.nro --nacp=/work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic v3" "Eidos experiment" "3.0" /work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe_v3.nro --nacp=/work/results/deko3d.nacp
             cp "$elf" /work/results/deko3d_probe.elf
             "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm" -n "$elf" > /work/results/deko3d_probe.symbols.txt
             cp sdl3-nx/LICENSE.txt /work/results/SDL-LICENSE.txt
@@ -176,7 +206,7 @@ jobs:
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: switch-deko3d-diagnostic-v2
+          name: switch-deko3d-diagnostic-v3
           path: results/
           if-no-files-found: error
 
