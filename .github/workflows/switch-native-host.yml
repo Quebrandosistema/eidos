@@ -49,6 +49,30 @@ jobs:
             -DWABT_ROOT="$WABT_ROOT" -DWASM2C="$WASM2C" -DWASM_OPT="$WASM_OPT" \
             -DSDL3_PREFIX="$sdl" -DEIDOS_HOST_BOUNDS_CHECKS=ON -DEIDOS_HOST_PARTS=96
           ninja -C build-native-host game.h gl_imports.c
+      - name: Build the tested NXVK archives
+        run: |
+          git clone --depth 1 --branch switch https://github.com/PalindromicBreadLoaf/nxvk.git native-nxvk
+          git -C native-nxvk rev-parse HEAD > native-results/NXVK-revision.txt
+          cd native-nxvk
+          make CONTAINER=docker IMAGE=nxvk image
+          docker run --rm -v "$PWD:/work" -w /work nxvk bash -euc 'make CONTAINER= all'
+          test -s switch/build/pkg/lib/libnvk.a
+          test -s switch/build/pkg/lib/libnvk_support.a
+          ls -lh switch/build/pkg/lib/*.a > ../native-results/vulkan-libraries.txt
+          if [ -f licenses/GPL-2.0-or-later ]; then cp licenses/GPL-2.0-or-later ../native-results/NXVK-LICENSE.txt; fi
+      - name: Use NXVK static ICD in SDL3
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('native-sdl/src/video/switch/SDL_switchvulkan.c')
+          s = p.read_text()
+          lines = s.splitlines(keepends=True)
+          lines = [line.replace('vkGetInstanceProcAddr(', 'vk_icdGetInstanceProcAddr(') if 'extern' in line else line.replace('(SDL_FunctionPointer)vkGetInstanceProcAddr', '(SDL_FunctionPointer)vk_icdGetInstanceProcAddr') for line in lines]
+          updated = ''.join(lines)
+          assert 'vk_icdGetInstanceProcAddr' in updated and updated != s
+          p.write_text(updated)
+          PY
+          git -C native-sdl diff > native-results/SDL-NXVK.patch
       - name: Compile shader variants and native SDL3
         run: |
           docker run --rm -v "$PWD:$PWD" -w "$PWD" -e JOBS=4 -e WABT_ROOT="$WABT_ROOT" -e EIDOS_VERSION=0.3.0-native devkitpro/devkita64:latest bash -eu -o pipefail -c '
@@ -68,7 +92,6 @@ jobs:
               -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_GPU=ON -DSDL_VULKAN=ON
             cmake --build native-sdl-build --parallel 4
             cmake --install native-sdl-build --prefix "$PWD/native-sdl-prefix"
-            find "$DEVKITPRO/portlibs/switch/lib" -iname "*vulkan*" -o -iname "*nvk*" > native-results/vulkan-libraries.txt
             sh host/switch/build-native.sh "$PWD/build-native-host" "$WABT_ROOT" "$PWD/native-sdl-prefix" "$PWD/native-out"
           '
           cp native-out/eidos_native_gpu.nro native-results/
