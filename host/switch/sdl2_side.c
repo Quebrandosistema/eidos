@@ -14,6 +14,185 @@
 #include "nx_audio.h"
 #include "sw2.h"
 
+/* Optional SaltyNX FPS telemetry, independent of the game and of its layout.
+ * Protocol reference: masagrator/SaltyNX and Status-Monitor-Overlay;
+ * homebrew integration notes: StevensND/nfsmw-nx/docs/console-overlays.md.
+ * Only FPS reporting is implemented; no FPS locks, clock or ReverseNX changes.
+ */
+typedef struct __attribute__((packed)) {
+    uint16_t width, height, calls;
+} NxResolution;
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint8_t fps;
+    float average;
+    uint8_t active, locked, mode, zero_sync, patch, api;
+    uint32_t ticks[10];
+    uint8_t buffers, set_buffers, active_buffers, set_active_buffers, display_sync;
+    NxResolution render[8], viewport[8];
+    uint8_t original_refresh, no_force60, force_suspend, refresh;
+    float read_speed;
+    uint8_t locked_docked;
+    uint64_t frame_number;
+    int8_t expected_buffers;
+} NxFpsBlock;
+_Static_assert(sizeof(NxFpsBlock) == 174, "NX-FPS shared block ABI");
+
+static SharedMemory perf_mem;
+static unsigned char *perf_page;
+static volatile NxFpsBlock *perf_block;
+static SDL_Thread *perf_thread;
+static int perf_stop, perf_attempted;
+static uint64_t perf_frames, perf_last, perf_swap_sum;
+static uint32_t perf_ticks[10], perf_size;
+
+static volatile NxFpsBlock *perf_find(void)
+{
+    if (!perf_page) return NULL;
+    for (size_t i = 0; i + sizeof(NxFpsBlock) <= 0x1000; i += 4) {
+        uint32_t magic;
+        memcpy(&magic, perf_page + i, sizeof magic);
+        if (magic == 0x465053) return (volatile NxFpsBlock *)(perf_page + i);
+    }
+    return NULL;
+}
+
+static Result perf_connect(void)
+{
+    Handle port = INVALID_HANDLE, memory = INVALID_HANDLE;
+    Result rc = svcConnectToNamedPort(&port, "SaltySD");
+    if (R_FAILED(rc)) return rc;
+    Service s = {0};
+    s.session = port;
+    if (!perf_page) {
+        rc = serviceDispatch(&s, 7, .in_send_pid = true,
+                             .out_handle_attrs = {SfOutHandleAttr_HipcCopy}, .out_handles = &memory);
+        if (R_SUCCEEDED(rc)) {
+            shmemLoadRemote(&perf_mem, memory, 0x1000, Perm_Rw);
+            rc = shmemMap(&perf_mem);
+            if (R_SUCCEEDED(rc)) perf_page = shmemGetAddr(&perf_mem);
+            else shmemClose(&perf_mem);
+        }
+    }
+    if (perf_page) {
+        perf_block = perf_find();
+        if (!perf_block) {
+            uint64_t bytes = sizeof(NxFpsBlock), offset = 0;
+            rc = serviceDispatchInOut(&s, 6, bytes, offset, .in_send_pid = true);
+            if (R_SUCCEEDED(rc) && offset <= 0x1000 - sizeof(NxFpsBlock)) {
+                NxFpsBlock *b = (NxFpsBlock *)(perf_page + offset);
+                memset(b, 0, sizeof *b);
+                b->magic = 0x465053;
+                perf_block = b;
+            }
+        }
+    }
+    uint64_t zero = 0;
+    (void)serviceDispatchIn(&s, 0, zero, .in_send_pid = true);
+    svcCloseHandle(port);
+    return rc;
+}
+
+/* A low-frequency worker keeps the overlay alive even below 10 FPS. The
+ * numbers come exclusively from successful presentation calls, not the worker.
+ * Periodic CSV lines expose present rate and time spent in swap/present. */
+static int perf_worker(void *unused)
+{
+    (void)unused;
+    const uint64_t freq = armGetSystemTickFreq();
+    uint64_t sample = armGetSystemTick(), retry = 0, old_frames = 0, old_swap = 0;
+    unsigned log_count = 0;
+    uint8_t fps = 0;
+    FILE *log = fopen("sdmc:/switch/eidos/eidos_perf.csv", "w");
+    if (log) fputs("seconds,present_fps,recent_frame_ms,swap_ms,saltynx_connected,width,height\n", log);
+    const uint64_t start = sample;
+    while (!__atomic_load_n(&perf_stop, __ATOMIC_ACQUIRE)) {
+        uint64_t now = armGetSystemTick();
+        if ((!perf_block || perf_block->magic != 0x465053) && now >= retry) {
+            perf_block = perf_find();
+            if (!perf_block) (void)perf_connect();
+            retry = now + freq;
+        }
+        uint64_t frames = __atomic_load_n(&perf_frames, __ATOMIC_ACQUIRE);
+        uint64_t last = __atomic_load_n(&perf_last, __ATOMIC_RELAXED);
+        uint32_t size = __atomic_load_n(&perf_size, __ATOMIC_RELAXED);
+        uint32_t ticks[10], count = 0;
+        uint64_t total = 0;
+        for (unsigned i = 0; i < 10; ++i) {
+            ticks[i] = __atomic_load_n(&perf_ticks[i], __ATOMIC_RELAXED);
+            if (ticks[i]) { total += ticks[i]; ++count; }
+        }
+        float average = total ? (float)((double)freq * count / total) : 0.0f;
+        if (now - sample >= freq) {
+            uint64_t swap = __atomic_load_n(&perf_swap_sum, __ATOMIC_RELAXED);
+            uint64_t n = frames - old_frames;
+            double rate = (double)n * freq / (now - sample);
+            fps = (uint8_t)(rate > 255 ? 255 : rate + 0.5);
+            if (log && (++log_count % 5 == 0)) {
+                fprintf(log, "%.2f,%.2f,%.3f,%.3f,%d,%u,%u\n",
+                        (double)(now-start)/freq, rate,
+                        count ? (double)total*1000.0/(freq*(double)count) : 0.0,
+                        n ? (double)(swap-old_swap)*1000.0/(freq*(double)n) : 0.0,
+                        perf_block && perf_block->magic == 0x465053,
+                        size >> 16, size & 0xffffu);
+                fflush(log);
+            }
+            old_frames = frames; old_swap = swap; sample = now;
+        }
+        if (perf_block && perf_block->magic == 0x465053) {
+            perf_block->active = last && now >= last && now - last < 2 * freq;
+            perf_block->api = 2; /* EGL/OpenGL */
+            perf_block->fps = fps;
+            perf_block->average = average;
+            perf_block->frame_number = frames;
+            if (count) {
+                uint32_t fill = (uint32_t)(total / count);
+                for (unsigned i = 0; i < 10; ++i) perf_block->ticks[i] = ticks[i] ? ticks[i] : fill;
+            }
+            NxResolution r = {(uint16_t)(size >> 16), (uint16_t)size, fps ? fps : 1};
+            if (r.width && r.height) {
+                perf_block->render[0] = r;
+                perf_block->viewport[0] = r;
+            }
+        }
+        svcSleepThread(25 * 1000 * 1000LL);
+    }
+    if (perf_block && perf_block->magic == 0x465053) perf_block->active = 0;
+    if (perf_page) shmemClose(&perf_mem);
+    perf_page = NULL; perf_block = NULL;
+    if (log) fclose(log);
+    return 0;
+}
+
+static void perf_present(uint64_t before, int w, int h)
+{
+    uint64_t now = armGetSystemTick();
+    uint64_t frame = __atomic_load_n(&perf_frames, __ATOMIC_RELAXED);
+    uint64_t last = __atomic_load_n(&perf_last, __ATOMIC_RELAXED);
+    if (last && now > last) {
+        uint64_t delta = now - last;
+        __atomic_store_n(&perf_ticks[frame % 10], delta > UINT32_MAX ? UINT32_MAX : (uint32_t)delta, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&perf_last, now, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&perf_swap_sum, now - before, __ATOMIC_RELAXED);
+    __atomic_store_n(&perf_size, ((uint32_t)w << 16) | (uint16_t)h, __ATOMIC_RELAXED);
+    __atomic_store_n(&perf_frames, frame + 1, __ATOMIC_RELEASE);
+    if (!perf_attempted) {
+        perf_attempted = 1;
+        __atomic_store_n(&perf_stop, 0, __ATOMIC_RELEASE);
+        perf_thread = SDL_CreateThreadWithStackSize(perf_worker, "eidos-perf", 64*1024, NULL);
+    }
+}
+
+static void perf_shutdown(void)
+{
+    if (perf_thread) {
+        __atomic_store_n(&perf_stop, 1, __ATOMIC_RELEASE);
+        SDL_WaitThread(perf_thread, NULL);
+        perf_thread = NULL;
+    }
+}
+
 /* ------------------------------------------------------------------ */
 /* Init, errors, time                                                  */
 /* ------------------------------------------------------------------ */
@@ -35,7 +214,7 @@ int sw2_init(void)
                     SDL_INIT_JOYSTICK | SDL_INIT_EVENTS | SDL_INIT_TIMER) == 0;
 }
 
-void sw2_quit(void) { SDL_Quit(); }
+void sw2_quit(void) { perf_shutdown(); SDL_Quit(); }
 const char *sw2_error(void) { return SDL_GetError(); }
 uint64_t sw2_counter(void) { return SDL_GetPerformanceCounter(); }
 uint64_t sw2_frequency(void) { return SDL_GetPerformanceFrequency(); }
@@ -101,7 +280,14 @@ int sw2_gl_make_current(void *win, void *ctx)
 }
 
 void sw2_gl_destroy(void *ctx) { SDL_GL_DeleteContext((SDL_GLContext)ctx); }
-void sw2_gl_swap(void *win) { SDL_GL_SwapWindow((SDL_Window *)win); }
+void sw2_gl_swap(void *win)
+{
+    int w, h;
+    SDL_GL_GetDrawableSize((SDL_Window *)win, &w, &h);
+    uint64_t before = armGetSystemTick();
+    SDL_GL_SwapWindow((SDL_Window *)win);
+    perf_present(before, w, h);
+}
 int sw2_gl_set_interval(int interval) { return SDL_GL_SetSwapInterval(interval) == 0; }
 int sw2_gl_get_interval(void) { return SDL_GL_GetSwapInterval(); }
 void *sw2_gl_proc(const char *name) { return SDL_GL_GetProcAddress(name); }
@@ -183,7 +369,14 @@ int sw2_render_copy(void *r, void *t, const float *src, const float *dst)
                            dst != NULL ? &d : NULL) == 0;
 }
 
-void sw2_render_present(void *r) { SDL_RenderPresent((SDL_Renderer *)r); }
+void sw2_render_present(void *r)
+{
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize((SDL_Renderer *)r, &w, &h);
+    uint64_t before = armGetSystemTick();
+    SDL_RenderPresent((SDL_Renderer *)r);
+    perf_present(before, w, h);
+}
 
 int sw2_save_bmp(int w, int h, uint32_t format, void *pixels, int pitch, const char *file)
 {
