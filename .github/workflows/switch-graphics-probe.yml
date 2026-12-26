@@ -121,24 +121,36 @@ jobs:
           mkdir -p results
           git -C nxvk rev-parse HEAD > results/nxvk-revision.txt
           printf 'Source: https://github.com/PalindromicBreadLoaf/nxvk/tree/%s\n' "$(cat results/nxvk-revision.txt)" > results/SOURCE.txt
-      - name: Build Vulkan and OpenGL driver archives
+      - name: Build Vulkan driver archives inside the toolchain image
         working-directory: nxvk
         run: |
           make CONTAINER=docker IMAGE=nxvk image
-          sudo make CONTAINER=docker IMAGE=nxvk gl
-          test -s switch/build/pkg/lib/libnvk.a
-          test -s switch/build/pkg/lib/libnvk_gl.a
-      - name: Build upstream Vulkan and Zink diagnostics
+          docker run --rm -v "$PWD:/work" -w /work nxvk bash -euc '
+            test -x /opt/devkitpro/devkitA64/bin/aarch64-none-elf-ar
+            make CONTAINER= all
+            test -s switch/build/pkg/lib/libnvk.a
+            test -s switch/build/pkg/lib/libnvk_support.a
+            bash switch/build/build-nro.sh nvk_vi_swapchain
+          '
+          test -s switch/smoke/out/nvk_vi_swapchain.nro
+          cp switch/smoke/out/nvk_vi_swapchain.nro ../results/
+          cp licenses/GPL-2.0-or-later ../results/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switch-nvk-diagnostic
+          path: results/
+          if-no-files-found: error
+      - name: Build Zink OpenGL and its matching NVK archives
         working-directory: nxvk
         run: |
-          sudo make CONTAINER=docker IMAGE=nxvk nro APP=nvk_vi_swapchain
-          docker run --rm -v "$PWD:/work" -w /work \
-            -e CROSS_BUILD=/work/switch/build/cross-zink \
-            nxvk bash switch/build/build-nro.sh gl_tri
-          test -s switch/smoke/out/nvk_vi_swapchain.nro
+          docker run --rm -v "$PWD:/work" -w /work nxvk bash -euc '
+            make CONTAINER= gl
+            test -s switch/build/pkg/lib/libnvk_gl.a
+            make CONTAINER= CROSS=switch/build/cross-zink driver
+            CROSS_BUILD=/work/switch/build/cross-zink bash switch/build/build-nro.sh gl_tri
+          '
           test -s switch/smoke/out/gl_tri.nro
-          cp switch/smoke/out/nvk_vi_swapchain.nro switch/smoke/out/gl_tri.nro ../results/
-          cp licenses/GPL-2.0-or-later ../results/
+          cp switch/smoke/out/gl_tri.nro ../results/
       - uses: actions/upload-artifact@v4
         with:
           name: switch-nvk-zink-diagnostics
