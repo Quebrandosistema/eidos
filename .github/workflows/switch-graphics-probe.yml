@@ -1,0 +1,140 @@
+name: Switch graphics bring-up (experimental)
+
+# Independent of release.yml: does not build or install the game.
+# Build 4 remains unchanged. These are driver diagnostics, not game NROs.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deko3d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Fetch SDL3 Switch fork
+        run: |
+          git clone --depth 1 --branch switch-sdl3-deko3d https://github.com/nx-mod/sdl3-nx.git sdl3-nx
+          mkdir -p results probe
+          git -C sdl3-nx rev-parse HEAD > results/sdl3-nx-revision.txt
+      - name: Create GPU clear diagnostic
+        run: |
+          cat > probe/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(switch_driver_probe C)
+          find_package(SDL3 CONFIG REQUIRED)
+          add_executable(deko3d_probe main.c)
+          target_link_libraries(deko3d_probe PRIVATE SDL3::SDL3)
+          EOF
+          cat > probe/main.c <<'EOF'
+          #include <SDL3/SDL.h>
+          #include <switch.h>
+          #include <stdio.h>
+          u32 __nx_applet_type = AppletType_Application;
+          int main(void) {
+              SDL_Window *window = NULL;
+              SDL_GPUDevice *gpu = NULL;
+              int claimed = 0, rc = 1;
+              if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) goto end;
+              window = SDL_CreateWindow("Deko3D probe", 1280, 720, 0);
+              if (!window) goto end;
+              gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, false, "deko3d");
+              if (!gpu) goto end;
+              if (!SDL_ClaimWindowForGPUDevice(gpu, window)) goto end;
+              claimed = 1;
+              for (unsigned i = 0; i < 300 && appletMainLoop(); i++) {
+                  SDL_Event e;
+                  while (SDL_PollEvent(&e)) if (e.type == SDL_EVENT_QUIT) goto done;
+                  SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
+                  SDL_GPUTexture *image = NULL;
+                  if (!cmd) goto end;
+                  if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &image, NULL, NULL)) {
+                      SDL_CancelGPUCommandBuffer(cmd); goto end;
+                  }
+                  if (image) {
+                      SDL_GPUColorTargetInfo target = {0};
+                      target.texture = image;
+                      target.clear_color = (SDL_FColor){0.05f, (float)(i % 60) / 60.0f, 0.5f, 1.0f};
+                      target.load_op = SDL_GPU_LOADOP_CLEAR;
+                      target.store_op = SDL_GPU_STOREOP_STORE;
+                      SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmd, &target, 1, NULL);
+                      if (!pass) { SDL_SubmitGPUCommandBuffer(cmd); goto end; }
+                      SDL_EndGPURenderPass(pass);
+                  }
+                  if (!SDL_SubmitGPUCommandBuffer(cmd)) goto end;
+                  SDL_Delay(33);
+              }
+          done:
+              rc = 0;
+          end:
+              if (rc) SDL_Log("Deko3D probe failed: %s", SDL_GetError());
+              if (gpu) SDL_WaitForGPUIdle(gpu);
+              if (claimed) SDL_ReleaseWindowFromGPUDevice(gpu, window);
+              if (gpu) SDL_DestroyGPUDevice(gpu);
+              if (window) SDL_DestroyWindow(window);
+              SDL_Quit();
+              return rc;
+          }
+          EOF
+      - name: Build SDL3 and homebrew probe
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work devkitpro/devkita64:latest bash -euc '
+            dkp-pacman -S --needed --noconfirm switch-deko3d switch-mesa
+            cmake -S sdl3-nx -B sdl-build -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+              -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON \
+              -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_VULKAN=OFF
+            cmake --build sdl-build --parallel 2
+            cmake --install sdl-build --prefix /work/sdl-prefix
+            cmake -S probe -B probe-build -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+              -DCMAKE_PREFIX_PATH=/work/sdl-prefix -DCMAKE_BUILD_TYPE=Release
+            cmake --build probe-build --parallel 2
+            elf=$(find probe-build -maxdepth 2 -type f \( -name deko3d_probe -o -name deko3d_probe.elf \) -print -quit)
+            test -n "$elf"
+            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic" "Eidos experiment" "1.0" /work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe.nro --nacp=/work/results/deko3d.nacp
+            cp sdl3-nx/LICENSE.txt /work/results/SDL-LICENSE.txt
+            cp probe/main.c probe/CMakeLists.txt /work/results/
+            rm /work/results/deko3d.nacp
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switch-deko3d-diagnostic
+          path: results/
+          if-no-files-found: error
+
+  nvk-zink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Fetch NXVK and record exact source revision
+        run: |
+          git clone --depth 1 --branch switch https://github.com/PalindromicBreadLoaf/nxvk.git nxvk
+          mkdir -p results
+          git -C nxvk rev-parse HEAD > results/nxvk-revision.txt
+          printf 'Source: https://github.com/PalindromicBreadLoaf/nxvk/tree/%s\n' "$(cat results/nxvk-revision.txt)" > results/SOURCE.txt
+      - name: Build Vulkan and OpenGL driver archives
+        working-directory: nxvk
+        run: |
+          make CONTAINER=docker IMAGE=nxvk image
+          make CONTAINER=docker IMAGE=nxvk gl
+          test -s switch/build/pkg/lib/libnvk.a
+          test -s switch/build/pkg/lib/libnvk_gl.a
+      - name: Build upstream Vulkan and Zink diagnostics
+        working-directory: nxvk
+        run: |
+          make CONTAINER=docker IMAGE=nxvk nro APP=nvk_vi_swapchain
+          docker run --rm -v "$PWD:/work" -w /work \
+            -e CROSS_BUILD=/work/switch/build/cross-zink \
+            nxvk bash switch/build/build-nro.sh gl_tri
+          test -s switch/smoke/out/nvk_vi_swapchain.nro
+          test -s switch/smoke/out/gl_tri.nro
+          cp switch/smoke/out/nvk_vi_swapchain.nro switch/smoke/out/gl_tri.nro ../results/
+          cp licenses/GPL-2.0-or-later ../results/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: switch-nvk-zink-diagnostics
+          path: results/
+          if-no-files-found: error
