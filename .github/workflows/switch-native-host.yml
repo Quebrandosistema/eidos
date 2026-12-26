@@ -1,0 +1,87 @@
+name: Switch native GPU host (experimental)
+
+# Reuses a previous module artifact; the normal release is not changed.
+on:
+  workflow_dispatch:
+    inputs:
+      module_run:
+        description: Successful release run containing the existing module artifact
+        required: true
+        default: '51968596842'
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      EIDOS_SDL_CACHE: ${{ github.workspace }}/.cache/sdl
+      EIDOS_WASM_CACHE: ${{ github.workspace }}/.cache/wasm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: module
+          path: module
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.module_run }}
+      - uses: actions/cache@v4
+        with:
+          path: .cache
+          key: deps-switch-native-${{ hashFiles('tools/fetch_sdl.py', 'tools/fetch_wasm.py') }}
+      - name: Fetch existing host module toolchain
+        run: |
+          python3 tools/fetch_sdl.py --flavor mingw
+          python3 tools/fetch_wasm.py
+          git clone --depth 1 --branch switch-sdl3-deko3d https://github.com/nx-mod/sdl3-nx.git native-sdl
+          mkdir -p native-results
+          git -C native-sdl rev-parse HEAD > native-results/SDL-revision.txt
+          test -s module/eidos_boot.wasm
+      - name: Prepare host imports from existing module
+        run: |
+          eval "$(python3 tools/fetch_wasm.py --locate | sed 's/^/export /')"
+          sdl=$(python3 tools/fetch_sdl.py --locate mingw)
+          echo "WABT_ROOT=$WABT_ROOT" >> "$GITHUB_ENV"
+          cmake -S host -B build-native-host -G Ninja \
+            -DEIDOS_WASM_MODULE="$PWD/module/eidos_boot.wasm" \
+            -DWABT_ROOT="$WABT_ROOT" -DWASM2C="$WASM2C" -DWASM_OPT="$WASM_OPT" \
+            -DSDL3_PREFIX="$sdl" -DEIDOS_HOST_BOUNDS_CHECKS=ON -DEIDOS_HOST_PARTS=96
+          ninja -C build-native-host game.h gl_imports.c
+      - name: Compile shader variants and native SDL3
+        run: |
+          docker run --rm -v "$PWD:$PWD" -w "$PWD" -e JOBS=4 -e WABT_ROOT="$WABT_ROOT" -e EIDOS_VERSION=0.3.0-native devkitpro/devkita64:latest bash -eu -o pipefail -c '
+            dkp-pacman -S --needed --noconfirm switch-dev switch-mesa
+            apt-get update && apt-get install -y --no-install-recommends cmake ninja-build spirv-cross python3 pkg-config
+            uam=$(command -v uam || find "$DEVKITPRO" -type f -name uam -print -quit)
+            if [ -z "$uam" ]; then
+              dkp-pacman -S --needed --noconfirm uam
+              uam=$(command -v uam || find "$DEVKITPRO" -type f -name uam -print -quit)
+            fi
+            test -x "$uam"
+            python3 host/switch/compile_dksh.py engine/platform/shaders/shaders_gen.h host/switch/native_dksh_table.h --uam "$uam" 2>&1 | tee native-results/shader-conversion.log
+            test -s host/switch/native_dksh_table.h
+            cmake -S native-sdl -B native-sdl-build -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+              -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON \
+              -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_GPU=ON -DSDL_VULKAN=ON
+            cmake --build native-sdl-build --parallel 4
+            cmake --install native-sdl-build --prefix "$PWD/native-sdl-prefix"
+            find "$DEVKITPRO/portlibs/switch/lib" -iname "*vulkan*" -o -iname "*nvk*" > native-results/vulkan-libraries.txt
+            sh host/switch/build-native.sh "$PWD/build-native-host" "$WABT_ROOT" "$PWD/native-sdl-prefix" "$PWD/native-out"
+          '
+          cp native-out/eidos_native_gpu.nro native-results/
+          cp native-sdl/LICENSE.txt native-results/SDL-LICENSE.txt
+      - name: Collect build diagnostics
+        if: always()
+        run: |
+          mkdir -p native-results
+          if [ -f native-out/link.log ]; then cp native-out/link.log native-results/; fi
+          if [ -f native-out/eidos.map ]; then cp native-out/eidos.map native-results/; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: switch-native-host-experimental
+          path: native-results/
+          if-no-files-found: error
