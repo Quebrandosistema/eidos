@@ -4,6 +4,11 @@ name: Switch graphics bring-up (experimental)
 # Build 4 remains unchanged. These are driver diagnostics, not game NROs.
 on:
   workflow_dispatch:
+    inputs:
+      run_nvk:
+        description: Also build NVK/Zink diagnostics
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,33 +32,84 @@ jobs:
           add_executable(deko3d_probe main.c)
           target_link_libraries(deko3d_probe PRIVATE SDL3::SDL3)
           set_target_properties(deko3d_probe PROPERTIES LINKER_LANGUAGE CXX)
+          target_link_options(deko3d_probe PRIVATE "-Wl,-Map=/work/results/deko3d_probe.map")
           EOF
           cat > probe/main.c <<'EOF'
           #include <SDL3/SDL.h>
           #include <switch.h>
           #include <stdio.h>
-          u32 __nx_applet_type = AppletType_Application;
+          #include <stdarg.h>
+          #include <unistd.h>
+          
+          static void logline(const char *fmt, ...) {
+              FILE *f = fopen("sdmc:/switch/deko3d_probe.log", "a");
+              if (!f) return;
+              va_list args;
+              va_start(args, fmt);
+              vfprintf(f, fmt, args);
+              va_end(args);
+              fputc('\n', f);
+              fflush(f);
+              fsync(fileno(f));
+              fclose(f);
+          }
+          static void SDLCALL log_sdl(void *userdata, int category, SDL_LogPriority priority, const char *message) {
+              (void)userdata;
+              logline("SDL[%d/%d] %s", category, (int)priority, message);
+          }
+          /* Let libnx use the actual applet type supplied by hbloader. */
+          static int preflight(void) {
+              Result rc = nvInitialize();
+              logline("nvInitialize: 0x%08x", (unsigned)rc);
+              if (R_FAILED(rc)) return 0;
+              rc = nvGpuInit();
+              logline("nvGpuInit: 0x%08x", (unsigned)rc);
+              if (R_FAILED(rc)) { nvExit(); return 0; }
+              rc = nvFenceInit();
+              logline("nvFenceInit: 0x%08x", (unsigned)rc);
+              if (R_FAILED(rc)) { nvGpuExit(); nvExit(); return 0; }
+              rc = nvMapInit();
+              logline("nvMapInit: 0x%08x", (unsigned)rc);
+              if (R_SUCCEEDED(rc)) nvMapExit();
+              nvFenceExit(); nvGpuExit(); nvExit();
+              return R_SUCCEEDED(rc);
+          }
           int main(void) {
+              remove("sdmc:/switch/deko3d_probe.log");
+              logline("Deko3D diagnostic 2.0: applet type %d", (int)appletGetAppletType());
+              SDL_SetLogOutputFunction(log_sdl, NULL);
+              SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
               SDL_Window *window = NULL;
               SDL_GPUDevice *gpu = NULL;
               int claimed = 0, rc = 1;
+              logline("Preflight: GPU services");
+              if (!preflight()) { logline("GPU service initialization failed"); return 1; }
+              logline("SDL_Init");
               if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) goto end;
-              window = SDL_CreateWindow("Deko3D probe", 1280, 720, 0);
+              logline("SDL_CreateWindow");
+              window = SDL_CreateWindow("Deko3D probe v2", 1280, 720, 0);
               if (!window) goto end;
-              gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, false, "deko3d");
+              logline("SDL_CreateGPUDevice (debug)");
+              gpu = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_PRIVATE, true, "deko3d");
               if (!gpu) goto end;
+              logline("SDL_ClaimWindowForGPUDevice");
               if (!SDL_ClaimWindowForGPUDevice(gpu, window)) goto end;
               claimed = 1;
+              logline("SDL_SetGPUAllowedFramesInFlight");
+              if (!SDL_SetGPUAllowedFramesInFlight(gpu, 1)) goto end;
               for (unsigned i = 0; i < 300 && appletMainLoop(); i++) {
                   SDL_Event e;
                   while (SDL_PollEvent(&e)) if (e.type == SDL_EVENT_QUIT) goto done;
+                  if (i == 0) logline("First command buffer");
                   SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu);
                   SDL_GPUTexture *image = NULL;
                   if (!cmd) goto end;
+                  if (i == 0) logline("First swapchain acquire");
                   if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &image, NULL, NULL)) {
                       SDL_CancelGPUCommandBuffer(cmd); goto end;
                   }
                   if (image) {
+                      if (i == 0) logline("First render pass");
                       SDL_GPUColorTargetInfo target = {0};
                       target.texture = image;
                       target.clear_color = (SDL_FColor){0.05f, (float)(i % 60) / 60.0f, 0.5f, 1.0f};
@@ -63,18 +119,22 @@ jobs:
                       if (!pass) { SDL_SubmitGPUCommandBuffer(cmd); goto end; }
                       SDL_EndGPURenderPass(pass);
                   }
+                  if (i == 0) logline("First submit");
                   if (!SDL_SubmitGPUCommandBuffer(cmd)) goto end;
+                  if (i == 0) logline("First frame submitted");
                   SDL_Delay(33);
               }
           done:
               rc = 0;
           end:
-              if (rc) SDL_Log("Deko3D probe failed: %s", SDL_GetError());
+              if (rc) logline("FAIL: %s", SDL_GetError());
+              logline("Cleanup");
               if (gpu) SDL_WaitForGPUIdle(gpu);
               if (claimed) SDL_ReleaseWindowFromGPUDevice(gpu, window);
               if (gpu) SDL_DestroyGPUDevice(gpu);
               if (window) SDL_DestroyWindow(window);
               SDL_Quit();
+              logline("Exit %d", rc);
               return rc;
           }
           EOF
@@ -85,9 +145,16 @@ jobs:
             if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
               apt-get update && apt-get install -y --no-install-recommends cmake ninja-build
             fi
+            debuglib=$(find "$DEVKITPRO" -type f -name libdeko3dd.a -print -quit)
+            if [ -n "$debuglib" ]; then
+              cp "$debuglib" "$(dirname "$debuglib")/libdeko3d.a"
+              echo "Deko3D debug library selected"
+            else
+              echo "Warning: debug archive unavailable; using release with preflight logging"
+            fi
             cmake -S sdl3-nx -B sdl-build -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
-              -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON \
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSDL_SHARED=OFF -DSDL_STATIC=ON \
               -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_VULKAN=OFF
             cmake --build sdl-build --parallel 2
             cmake --install sdl-build --prefix /work/sdl-prefix
@@ -95,23 +162,26 @@ jobs:
             test -n "$sdl_config"
             cmake -S probe -B probe-build -G Ninja \
               -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
-              -DSDL3_DIR="$(dirname "$sdl_config")" -DCMAKE_BUILD_TYPE=Release
+              -DSDL3_DIR="$(dirname "$sdl_config")" -DCMAKE_BUILD_TYPE=RelWithDebInfo
             cmake --build probe-build --parallel 2
             elf=$(find probe-build -maxdepth 2 -type f \( -name deko3d_probe -o -name deko3d_probe.elf \) -print -quit)
             test -n "$elf"
-            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic" "Eidos experiment" "1.0" /work/results/deko3d.nacp
-            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe.nro --nacp=/work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/nacptool" --create "Deko3D diagnostic v2" "Eidos experiment" "2.0" /work/results/deko3d.nacp
+            "$DEVKITPRO/tools/bin/elf2nro" "$elf" /work/results/deko3d_probe_v2.nro --nacp=/work/results/deko3d.nacp
+            cp "$elf" /work/results/deko3d_probe.elf
+            "$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm" -n "$elf" > /work/results/deko3d_probe.symbols.txt
             cp sdl3-nx/LICENSE.txt /work/results/SDL-LICENSE.txt
             cp probe/main.c probe/CMakeLists.txt /work/results/
             rm /work/results/deko3d.nacp
           '
       - uses: actions/upload-artifact@v4
         with:
-          name: switch-deko3d-diagnostic
+          name: switch-deko3d-diagnostic-v2
           path: results/
           if-no-files-found: error
 
   nvk-zink:
+    if: inputs.run_nvk
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
