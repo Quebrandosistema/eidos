@@ -65,7 +65,7 @@ for f in $SRC/gl_imports.c $WABT/wasm-rt-impl.c $WABT/wasm-rt-mem-impl.c \
          $ROOT/host/main.c $ROOT/host/fiber.c $ROOT/host/par.c $ROOT/host/net.c \
          $ROOT/host/wasi.c $ROOT/host/sdl.c $ROOT/host/sdl_gpu.c $ROOT/host/speech.c $ROOT/host/pick_switch.c \
          $ROOT/install/location.c $ROOT/sdk/plat_save.c $ROOT/sdk/plat_dir.c $ROOT/sdk/crash_log.c $ROOT/sdk/discord_ipc.c \
-         $HERE/vmem.c; do
+         $HERE/vmem.c $HERE/gl_read.c; do
     $DKA-gcc $HOSTF -c $f -o $OUT/host/$(basename $f .c).o
 done
 
@@ -75,6 +75,27 @@ LIBS=$(pkg-config --libs --static sdl3 | sed 's/-lvulkan_nouveau//g')
 # The proven NXVK static driver provides the Vulkan ICD entry point.
 $DKA-gcc -O2 $ARCH -ffunction-sections -fdata-sections -D__SWITCH__ -D_GNU_SOURCE -D_DEFAULT_SOURCE \
     -I$DEVKITPRO/libnx/include -I$PORT/include -c "$NXVK_ROOT/switch/smoke/nvk_compat.c" -o "$OUT/host/nvk_compat.o"
+# Mesa's EGL/GL and NVK use different internal ABI versions. Rename every
+# overlapping global (including weak symbols) in BOTH NVK archives so their
+# intra-driver references follow the new names. Keep the original archives.
+ISO=$OUT/nvk-isolated
+mkdir -p "$ISO"
+export LC_ALL=C
+$DKA-nm -P -g --defined-only "$NVK_LIB/libnvk.a" "$NVK_LIB/libnvk_support.a" > "$ISO/nvk.nm"
+: > "$ISO/mesa.nm"
+for a in "$PORT/lib/libEGL.a" "$PORT/lib/libGL.a" "$PORT/lib/libglapi.a" "$PORT/lib/libGLESv1_CM.a" "$PORT/lib/libGLESv2.a"; do
+    if [ -f "$a" ]; then $DKA-nm -P -g --defined-only "$a" >> "$ISO/mesa.nm"; fi
+done
+awk 'NF >= 2 && $2 ~ /^[A-Za-z?]$/ {print $1}' "$ISO/nvk.nm" | sort -u > "$ISO/nvk.symbols"
+awk 'NF >= 2 && $2 ~ /^[A-Za-z?]$/ {print $1}' "$ISO/mesa.nm" | sort -u > "$ISO/mesa.symbols"
+comm -12 "$ISO/nvk.symbols" "$ISO/mesa.symbols" | awk '$1 != "vk_icdGetInstanceProcAddr" {print $1, "eidos_nvk_" $1}' > "$ISO/rename.txt"
+test -s "$ISO/rename.txt"
+echo "Isolating $(wc -l < "$ISO/rename.txt") Mesa/NVK shared symbols"
+for a in libnvk.a libnvk_support.a; do
+    $DKA-objcopy --redefine-syms="$ISO/rename.txt" "$NVK_LIB/$a" "$ISO/$a"
+    $DKA-ranlib "$ISO/$a"
+done
+NVK_LIB=$ISO
 NVK_LIBS="-L$NVK_LIB -Wl,--whole-archive -lnvk -Wl,--no-whole-archive -lnvk_support -lz -lexpat -Wl,-u,vk_icdGetInstanceProcAddr"
 $DKA-gcc -specs=$DEVKITPRO/libnx/switch.specs $ARCH -Wl,--gc-sections -Wl,-Map,$OUT/eidos.map \
     -o $OUT/eidos_native_gpu.elf $OUT/game/*.o $OUT/host/*.o \
