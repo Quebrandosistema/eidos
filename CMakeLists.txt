@@ -17,7 +17,7 @@
 #
 
 cmake_minimum_required(VERSION 3.16)
-project(eidos VERSION 0.3.0 LANGUAGES C)
+project(eidos VERSION 0.3.1 LANGUAGES C)
 
 # The version players and the lobby see (docs/distribution.md).  A release
 # build (EIDOS_RELEASE=ON, the release workflow) is the plain number; any
@@ -572,6 +572,7 @@ set(BW_SDK_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/tcbl.c          # the port's helper over tcbl.c
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/vfs.c           # data root, mod list, path resolution
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/vfs_narc.c      # member-level NARC overrides, the merged archive
+    ${CMAKE_CURRENT_SOURCE_DIR}/sdk/vfs_pokegra.c   # a mod's sprite files, checked at the merge
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/vfs_msg.c       # text bank line files (`<bank>.msg`)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/vfs_sdat.c      # the sound archive append merge
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/inflate.c       # DEFLATE, for packaged mods
@@ -579,6 +580,7 @@ set(BW_SDK_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/bw_limits.c     # content limits mods raise (bw_limit_get)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/battle_handlers.c  # mod moves, abilities, items that work like a built-in one
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/battle_code.c  # a mod's own battle code (docs/battle-code.md)
+    ${CMAKE_CURRENT_SOURCE_DIR}/sdk/battle_terrain.c  # the terrains, and the states a handler line's `while` names
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/move_kinds.c  # bite, pulse, ball and powder moves (move_kinds.txt)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/battle_gimmick.c  # Mega Evolution and the other battle gimmicks (docs/battle-gimmicks.md)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/battle_moves.c  # guards' contact effects and third types of eidos's move bases
@@ -943,6 +945,7 @@ set(BW_ENGINE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/affine.c     # PA..PD, the per-pixel resample
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/compose.c    # the OBJ compositor
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/rig.c        # rig block loading
+    ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/sheet_pages.c  # a mod's battle sheet of more than one page
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/bg.c         # BG layers, the frame compositor
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/bg_affine.c  # rotation/scaling BG layers
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/g2d/window.c     # windows, alpha and brightness
@@ -2043,7 +2046,7 @@ endif()
 # expected pixel in them is computed on paper from the hardware rule under
 # test.  They are the counterweight to the oracle comparisons, which can
 # only ever show that two implementations agree.
-foreach(t test_affine test_bg_affine test_window test_frame test_tcbl test_heap test_vfs test_arcid test_compose3d test_dsmem)
+foreach(t test_affine test_sheet_pages test_bg_affine test_window test_frame test_tcbl test_heap test_vfs test_arcid test_compose3d test_dsmem)
     add_executable(${t} ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.c)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(${t} PRIVATE eidos)
@@ -2102,6 +2105,16 @@ foreach(t test_mod_surface test_mod_event test_mod_state test_mod_declare test_m
     target_link_libraries(${t} PRIVATE eidos)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# The terrains and the conditions of handler lines, through the port's own
+# dispatch and ability handlers over a double of the game's event list (its
+# functions replace the weak references of sdk/battle_terrain.c).
+add_executable(test_battle_terrain ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_battle_terrain.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/battle_event_fake.c)
+target_include_directories(test_battle_terrain PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/sdk ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(test_battle_terrain PRIVATE eidos)
+add_test(NAME test_battle_terrain COMMAND test_battle_terrain)
 
 # Isolate the restart test's backup-chip double from the real ARM7 chip.
 # Apple ld can pull that archive member to satisfy other weak references.
@@ -2256,7 +2269,7 @@ add_test(NAME test_hires COMMAND test_hires)
 # The FS shim, the overlay registry and member-level mod overrides:
 # synthetic checks always, and the real-data half when the data root's
 # parent holds the extract's tables.
-foreach(t test_fs test_overlay test_vfs_members)
+foreach(t test_fs test_overlay test_vfs_members test_vfs_pokegra)
     add_executable(${t} ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.c)
     target_include_directories(${t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(${t} PRIVATE eidos)
@@ -3242,7 +3255,7 @@ target_include_directories(eidos_boot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/avatar)
 if(VITA)
     # sdk/plat_crash.c catches calls to DS code addresses through kubridge
-    target_link_libraries(eidos PUBLIC kubridge_stub)
+    target_link_libraries(eidos PUBLIC kubridge_stub SceVshBridge_stub)
     # VitaSDK's libdl (the native mod loader's dlsym, and SDL3's) needs the
     # hash call of SceSblSsMgr, after it: the line's very end
     set(CMAKE_C_STANDARD_LIBRARIES "${CMAKE_C_STANDARD_LIBRARIES} -lSceSblSsMgr_stub")
@@ -3268,6 +3281,7 @@ if(VITA)
     # 8-bit indexed PNGs without alpha, the only kind the system installs
     set(VITA_SYS "${CMAKE_CURRENT_SOURCE_DIR}/vita/sce_sys")
     vita_create_vpk(eidos.vpk EIDS00001 eidos_boot.self VERSION 01.00 NAME "eidos"
+        FILE "${CMAKE_CURRENT_SOURCE_DIR}/GAMESPY-LICENSE.txt" GAMESPY-LICENSE.txt
         FILE "${VITA_SYS}/icon0.png" sce_sys/icon0.png
         FILE "${VITA_SYS}/pic0.png" sce_sys/pic0.png
         FILE "${VITA_SYS}/livearea/contents/bg.png" sce_sys/livearea/contents/bg.png
@@ -3453,6 +3467,7 @@ endif()
 if(NOT MSVC AND NOT APPLE AND EIDOS_BOOT AND TARGET eidos_platform)
     target_sources(eidos_boot PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/sdk/battle_view.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/sdk/mcss_pages.c  # battle sprite sheets of more than one page (docs/battle-sheets.md)
         ${CMAKE_CURRENT_SOURCE_DIR}/sdk/closeup.c  # N's close-up on wide screens (#99)
         ${CMAKE_CURRENT_SOURCE_DIR}/sdk/field_clouds.c  # the sea of clouds under the Pokemon League, for wide screens (#70)
         ${EIDOS_PLACE_SOURCES}
@@ -3465,7 +3480,16 @@ if(NOT MSVC AND NOT APPLE AND EIDOS_BOOT AND TARGET eidos_platform)
         "-Wl,--wrap=G3D_SYSTEM_DrawObject"
         "-Wl,--wrap=G3D_SYSTEM_DrawObjectCulling"
         "-Wl,--wrap=G3D_CAMERA_Reset"
-        "-Wl,--wrap=MCSS_Draw")
+        "-Wl,--wrap=MCSS_Draw"
+        "-Wl,--wrap=MCSS_Add"
+        "-Wl,--wrap=MCSS_TOOL_AddPokeMcss"
+        "-Wl,--wrap=MCSS_ReloadResource"
+        "-Wl,--wrap=MCSS_SetMosaic"
+        "-Wl,--wrap=MCSS_Del"
+        "-Wl,--wrap=MCSS_Exit"
+        "-Wl,--wrap=ARC_UTIL_LoadBgCharDataFromArchive"
+        "-Wl,--wrap=ARC_UTIL_LoadBgCharDataFromHandle"
+        "-Wl,--wrap=ov094_BTLV_MCSS_GetSlotPosition")
     # The game's own five options for the settings screen's Game tab (sdk/game_options.c).  A source of the
     # program, not of the library: the settings reach it through weak names, which pull no library member in.
     target_sources(eidos_boot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sdk/game_options.c)

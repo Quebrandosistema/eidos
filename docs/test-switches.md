@@ -143,6 +143,7 @@ holds the move steps (their frames then count from when it opens), and
 | `EIDOS_SUN_LENGTH=N` | The longest shadow, over the height of what casts it (default 2; `0` for the real lengths). |
 | `EIDOS_MOONLIGHT=1` | The ground the moon reaches is a little brighter. |
 | `EIDOS_SUN_TRACE=1` | Logs the light, how many polygons of each kind there are, the time the shadow programs took to make, and for each person how far under their feet the drawn ground is. In a battle: the battle's light, once a second. |
+| `EIDOS_SUNK=0` | Real-map battles draw the Pokemon on water, snow and sand as the game does, not a little under them ([sunk-sprites.md](sunk-sprites.md)). For comparing. |
 | `EIDOS_NO_CLOUDS=1` | Outdoor battles have no cloud layer (`docs/battle-backdrop.md`). For comparing. |
 | `BMAP_MODEL_LOG=1` (or `all`) | Logs each building model the battle map places near the player (`all`: the far ones too), with its place and whether it is remade. |
 | `BMAP_PLACE_LOG=1` | Logs the battle map's placement: timings of its stages, the live objects, the bodies stood on the floor. |
@@ -375,6 +376,7 @@ starts. They can be set by hand to try that behaviour on a desktop.
 | `EIDOS_INTRO_LOG=1` | The multiplayer intro's steps (`sdk/mp_trainer.c`). |
 | `EIDOS_AVATAR_LOG=1` | The avatar's pictures that could not be read (`engine/avatar/avatar.c`). |
 | `EIDOS_BATTLE_VIEW_LOG=1` | The real-map battle's steps: map, camera, sprites (`sdk/battle_view.c`). |
+| `EIDOS_SHEET_LOG=1` | Battle sheets of more than one page: each load, and each page as it is copied to the texture memory (`sdk/mcss_pages.c`). |
 | `EIDOS_LINK_RATE_LOG=1`, `EIDOS_WM_LOG=1` | The wireless link's rate, and the DS wireless library's calls (`sdk/link.c`, `sdk/arm7/wm.c`). |
 | `EIDOS_LANG_LOG=1` | Each data word that points at the cartridge language's own data (`sdk/armdata.c`). |
 | `EIDOS_LANG_AUDIT=<dir>` | Compares every overlay's language data with the files in that folder (`sdk/langmap.c`). |
