@@ -1409,6 +1409,10 @@ static int backdrop_init(EidosGl *g)
 #else
     g_bd.es2 = getenv("EIDOS_GL_BD_ES2") != NULL;
 #endif
+#if defined(__SWITCH__)
+    fprintf(stderr, "eidos: build7 backdrop shader=%s (EIDOS_GL_BD_ES2=%s)\n",
+            g_bd.es2 ? "ES2" : "GL330", getenv("EIDOS_GL_BD_ES2") != NULL ? "present" : "absent");
+#endif
     if (g_bd.es2) {
         unsigned i;
         int ok;
@@ -4375,6 +4379,63 @@ static void sunk_effects_draw(EidosGl *g, const G3dBackdrop *b, int w, int h, in
 }
 #endif
 
+/* Switch-only A/B test: keep the DS AA flag untouched, but omit the
+ * expensive MSAA/2x fallback for real-map rendering by default. */
+static int frame_aa_enabled(const G3dSnapshot *s)
+{
+#if defined(__SWITCH__)
+    static int realmap_aa = -1;
+    if (realmap_aa < 0) {
+        const char *v = getenv("EIDOS_SWITCH_REALMAP_AA");
+        realmap_aa = v != NULL && v[0] == '1';
+        fprintf(stderr, "eidos: build7 real-map AA=%s\n", realmap_aa ? "original" : "off");
+    }
+    if (s->backdrop.valid && !realmap_aa) return 0;
+#endif
+    return (s->disp3dcnt & 0x10u) != 0;
+}
+
+#if defined(__SWITCH__)
+/* Sample only one render per mode/target every five seconds. Submit includes
+ * CPU and any driver stalls; drain is time waiting for queued GL work, not
+ * an isolated GPU timer. Never include these samples in FPS comparisons. */
+static unsigned long long switch_diag_begin(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
+{
+    static unsigned long long last[2][3];
+    static int enabled = -1;
+    const unsigned mode = s->backdrop.valid != 0;
+    const unsigned target = fb == &g->fb[0] ? 0u : fb == &g->fb[1] ? 1u : 2u;
+    const BmapScene *sc = (const BmapScene *)s->backdrop.scene;
+    unsigned long long now = bw_clock_ns();
+    if (enabled < 0) {
+        const char *v = getenv("EIDOS_SWITCH_DIAG");
+        enabled = v == NULL || v[0] != '0';
+    }
+    if (!enabled || (last[mode][target] && now - last[mode][target] < 5000000000ull)) return 0;
+    last[mode][target] = now;
+    fprintf(stderr, "eidos: build7 sample mode=%s target=%u size=%dx%d aa_requested=%d aa_effective=%d integer_samples=%d backdrop_vertices=%u backdrop_draws=%u polys=%u shader=%s\n",
+            mode ? "real-map" : "no-backdrop", target, w, h, (s->disp3dcnt & 0x10u) != 0,
+            frame_aa_enabled(s), g->integer_samples, sc ? (unsigned)sc->nv : 0u, sc ? (unsigned)sc->nd : 0u,
+            (unsigned)s->n_polys, g_bd.es2 ? "ES2" : "GL330");
+    glFinish();
+    return bw_clock_ns();
+}
+static void switch_diag_step(unsigned long long *t, const char *stage)
+{
+    unsigned long long submitted, done;
+    if (!*t) return;
+    submitted = bw_clock_ns();
+    glFinish();
+    done = bw_clock_ns();
+    fprintf(stderr, "eidos: build7 stage=%s submit_ms=%.2f drain_ms=%.2f\n", stage,
+            (double)(submitted - *t) / 1e6, (double)(done - submitted) / 1e6);
+    *t = bw_clock_ns();
+}
+#define SW_DIAG_STEP(label) switch_diag_step(&diag, label)
+#else
+#define SW_DIAG_STEP(label) ((void)0)
+#endif
+
 static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
 {
     unsigned i, nv = 0;
@@ -4394,6 +4455,9 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
         return -1;
     }
     backdrop = s->backdrop.valid && g_bd.prog != 0 && !s->wbuffer;
+#if defined(__SWITCH__)
+    unsigned long long diag = switch_diag_begin(g, fb, s, w, h);
+#endif
 #if defined(__vita__)
     /* An error an earlier call left is not this frame's (the check at the
      * end): vitaGL raises GL_INVALID_ENUM for each glPixelStorei parameter
@@ -4483,17 +4547,19 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
     }
 
     eidos_prof_end(EIDOS_PROF_GLUP, t_up);
+    SW_DIAG_STEP("texture-upload");
     t_dr = eidos_prof_begin();
 #if !defined(__vita__)
     if (!wvert) {
         sun = sun_pass(g, s);
     }
 #endif
+    SW_DIAG_STEP("sun-shadow");
     unsigned long long t_gs = bw_clock_ns();
     /* (the test of use_ms below without its target: where that one fails,
      * the range is sent and changes nothing) */
     range = FLOATS_PER_VERTEX > FLOATS_NO_RANGE && g->integer_samples >= MSAA_SAMPLES &&
-            (s->disp3dcnt & 0x10u) != 0 && (long)w * (long)h <= MSAA_MAX_PIXELS;
+            frame_aa_enabled(s) && (long)w * (long)h <= MSAA_MAX_PIXELS;
     g_vf = range ? FLOATS_PER_VERTEX : FLOATS_NO_RANGE;
     /* vertices: each polygon as a fan of triangles */
     need = (size_t)s->n_polys * (wvert ? 12u : 6u) * FLOATS_PER_VERTEX;
@@ -4613,7 +4679,7 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
             !(gpu_env(GPU_ENV_EDGE) != NULL && gpu_env(GPU_ENV_EDGE)[0] == '0');
     fog = (s->disp3dcnt & 0x80u) != 0 && g->pfog != 0;
     use_ms = g->integer_samples >= MSAA_SAMPLES &&
-             (s->disp3dcnt & 0x10u) != 0 && msaa_target(g, fb, w, h);
+             frame_aa_enabled(s) && msaa_target(g, fb, w, h);
     if (!use_ms) {
         g->glBindFramebuffer(GL_FRAMEBUFFER, fb->fbo);
     }
@@ -4653,6 +4719,7 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
     }
 #endif
 
+    SW_DIAG_STEP("prepare-clear");
     if (backdrop) {
         if (s->backdrop.front_only) {
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
@@ -4661,6 +4728,7 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
         g_bd.from_parts = 0;
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     }
+    SW_DIAG_STEP("backdrop-back");
 #if defined(__vita__)
     g_bd.idle = s->backdrop.valid || s->backdrop.warm != NULL ? 0u : g_bd.idle + 1u;
     if (g_bd.idle == 30u && g_bd.n_part > 0u) {
@@ -4825,6 +4893,7 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
             }
         }
     }
+    SW_DIAG_STEP("sprites-leaves-warm");
     if (backdrop && s->backdrop.n_poke > 0) {
         backdrop_draw(g, &s->backdrop, BD_FRONT);
         g_bd.from_parts = 0;
@@ -4842,6 +4911,7 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
 #if !defined(__vita__)
     g->glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 #endif
+    SW_DIAG_STEP("backdrop-front-effects");
     if (use_ms) {
         /* resolve the samples into the frame's targets: the colour averaged,
          * the ID buffer and the depth from one sample (integer and depth
@@ -4867,12 +4937,14 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
         g->glDrawBuffers(2, both);
         gpu_slow("3D (OpenGL): the many-sample picture resolved", &t_gs);
     }
+    SW_DIAG_STEP("msaa-resolve");
     if (edges) {
         edge_pass(g, fb, s, w, cdepth);
     }
     if (fog) {
         fog_pass(g, fb, s);
     }
+    SW_DIAG_STEP("edges-fog");
     gpu_slow("3D (OpenGL): outlines and fog", &t_gs);
 #if defined(__vita__)
     vita_dump_target(s, w, h);          /* (EIDOS_VITA_G3D_DUMP: a test's picture) */
@@ -4891,7 +4963,7 @@ static int render_with_aa(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int
         eidos_gl_wide_take(g);
     }
     if (g != NULL && s != NULL && w > 0 && h > 0 &&
-        g->integer_samples < MSAA_SAMPLES && (s->disp3dcnt & 0x10u) != 0 &&
+        g->integer_samples < MSAA_SAMPLES && frame_aa_enabled(s) &&
         (long)w * h <= MSAA_MAX_PIXELS && !g->es) {
         /* (not on a phone: four times a phone screen's pixels every frame
          * cost more than a frame's time there, and at its density the
