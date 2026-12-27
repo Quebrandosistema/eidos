@@ -1486,7 +1486,7 @@ build8_plain_backdrop:
     g->glGenBuffers(1, &g_bd.vbo);
     g->glGenBuffers(1, &g_bd.ibo);
     if (switch_runtime())
-        fprintf(stderr, "eidos: build8 platform=Switch backdrop-shader=%s\n", g_bd.es2 ? "ES2-lite" : "GL330");
+        fprintf(stderr, "eidos: build9 platform=Switch backdrop-shader=%s\n", g_bd.es2 ? "ES2-lite" : "GL330");
     return 0;
 }
 
@@ -2287,7 +2287,9 @@ static void backdrop_draw(EidosGl *g, const G3dBackdrop *b, int what)
             }
             bd_send_1i(g, &sent, BD_SENT_BB, g_bd.u_bb, &sent.bb, step.billboard);
             bd_send_1i(g, &sent, BD_SENT_GRASS, g_bd.u_grass, &sent.grass, d->grass);
-            if (!(sent.have & BD_SENT_PIVOT) || memcmp(sent.pivot, d->pivot, sizeof sent.pivot) != 0) {
+            /* A non-billboard vertex never reads u_pivot. Avoid breaking otherwise
+             * compatible batches for the unused per-object position. */
+            if (step.billboard && (!(sent.have & BD_SENT_PIVOT) || memcmp(sent.pivot, d->pivot, sizeof sent.pivot) != 0)) {
                 bd_flush(&sent);
                 g->glUniform3fv(g_bd.u_pivot, 1, d->pivot);
                 memcpy(sent.pivot, d->pivot, sizeof sent.pivot);
@@ -4437,7 +4439,7 @@ static int render_into(EidosGl *g, GlFb *fb, const G3dSnapshot *s, int w, int h)
         if (last[mode][target] == 0 || now - last[mode][target] >= 5000000000ull) {
             const BmapScene *sc = (const BmapScene *)s->backdrop.scene;
             last[mode][target] = now;
-            fprintf(stderr, "eidos: build8 mode=%s target=%u size=%dx%d aa_request=%d aa_effective=%d samples=%d vertices=%u draws=%u shader=%s\n",
+            fprintf(stderr, "eidos: build9 mode=%s target=%u size=%dx%d aa_request=%d aa_effective=%d samples=%d vertices=%u draws=%u shader=%s\n",
                     mode ? "realmap" : "original/field", target, w, h,
                     (s->disp3dcnt & 0x10u) != 0, frame_aa_enabled(s), g->integer_samples,
                     sc ? (unsigned)sc->nv : 0u, sc ? (unsigned)sc->nd : 0u,
