@@ -135,22 +135,6 @@ static void ff_step(BootRun *run)
  * step on a slow host, so drawing the frames that are dropped kept the
  * host behind.  Not for a frame something reads: the display capture, a
  * test's picture, a --screenshot or EIDOS_SHOT_EVERY run. */
-/* On Switch, keep the game tick at its original rate and cap only presentation.
- * A small tolerance accommodates the 59.83 Hz game clock and vblank jitter. */
-static int switch_present_skip(BootRun *run)
-{
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *console = getenv("EIDOS_CONSOLE");
-        enabled = console != NULL && strcmp(console, "Switch") == 0;
-    }
-    if (!enabled || run->plat == NULL || run->must_show || run->ff_shown_ns == 0u) {
-        return 0;
-    }
-    const u64 now = eidos_platform_now_ns(run->plat);
-    return now >= run->ff_shown_ns && now - run->ff_shown_ns < 32000000ull;
-}
-
 static void lag_step(BootRun *run)
 {
     static int shots = -1;
@@ -160,8 +144,7 @@ static void lag_step(BootRun *run)
     }
     run->must_show = shots || eidos_ui_script_draw();
     run->lag_skip = !run->ff_skip && !run->must_show && run->plat != NULL
-        && ((eidos_platform_lag_frames(run->plat) >= 2u && run->skipped < 3u)
-            || (!run->refresh && switch_present_skip(run)))
+        && eidos_platform_lag_frames(run->plat) >= 2u && run->skipped < 3u
         && (bw_io_read32(0x04000064u) & 0x80000000u) == 0u;
 }
 
@@ -242,9 +225,6 @@ static void debug_crash_step(BootRun *run)
  * between two ticks use it too, refresh.c). */
 void boot_present(BootRun *run)
 {
-    if (switch_present_skip(run)) {
-        return;
-    }
     run->skipped = 0;
     run->ff_shown_ns = eidos_platform_now_ns(run->plat);
     if (run->hi_n != 0u) {
