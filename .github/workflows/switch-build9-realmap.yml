@@ -1,0 +1,267 @@
+# Experimental Build 9 only; copied from the existing release pipeline.
+name: Switch Build 9 Real Map
+on:
+  push:
+    branches: [switch-build9-realmap-profile]
+permissions:
+  contents: read
+env:
+  # The relay the release builds talk to by default.  Empty: none.
+  EIDOS_DEFAULT_RELAY: ${{ vars.EIDOS_DEFAULT_RELAY }}
+  # The Discord application of the player's status (docs/discord-status.md).
+  # The number is public: Discord shows it to every client.
+  EIDOS_DISCORD_APP_ID: "1585808048927146128"
+  LINUXDEPLOY_URL: https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage
+  LINUXDEPLOY_SHA256: 4648f278ab3ef31f819e67c30d50f462640e5365a77637d7e6f2ad9fd0b4522a
+
+jobs:
+  meta:
+    name: version and pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.m.outputs.version }}
+      pin: ${{ steps.m.outputs.pin }}
+      # the release's tag, and the launcher's version (a test build's
+      # carries its suffix, so the real release still counts as newer)
+      tag: ${{ steps.m.outputs.tag }}
+      launcher_version: ${{ steps.m.outputs.launcher_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        shell: bash
+        run: |
+          version=$(sed -n 's/^project(eidos VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          pin=$(sed -n 's/^set(EIDOS_ALETHEIA_PIN "\([0-9a-f]*\)").*/\1/p' cmake/aletheia_pin.cmake)
+          [ -n "$version" ] && [ -n "$pin" ] || { echo "cannot read version or pin"; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match CMakeLists.txt version ${version}"
+            exit 1
+          fi
+          pre="${{ inputs.prerelease }}"
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            tag="${GITHUB_REF_NAME}"; lver="$version"
+          elif [ -n "$pre" ]; then
+            echo "$pre" | grep -Eq '^[0-9A-Za-z.]+$' || { echo "prerelease suffix: letters, digits and dots"; exit 1; }
+            tag="v${version}-${pre}"; lver="${version}-${pre}"
+          elif [ "${{ inputs.release }}" = true ]; then
+            tag="v${version}"; lver="$version"
+          else
+            tag="v${version}-test"; lver="$version"
+          fi
+          # a release or test-build run makes the tag itself: stop now if it
+          # is taken
+          if { [ "${{ inputs.release }}" = true ] || [ -n "$pre" ]; } &&
+             git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
+            echo "${tag} is already tagged: raise the version in CMakeLists.txt or the suffix"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "launcher_version=$lver" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "eidos $version, aletheia $pin"
+
+  linux:
+    name: linux
+    needs: meta
+    if: ${{ !inputs.only || inputs.only == 'all' || inputs.only == 'linux' || inputs.only == 'phones' || inputs.only == 'consoles' }}
+    runs-on: ubuntu-22.04     # the oldest glibc we ship against
+    timeout-minutes: 90
+    env:
+      EIDOS_WAMR_CACHE: ${{ github.workspace }}/.cache/wamr
+      EIDOS_MBEDTLS_CACHE: ${{ github.workspace }}/.cache/mbedtls
+      EIDOS_WASM_CACHE: ${{ github.workspace }}/.cache/wasm
+      EIDOS_SDL_CACHE: ${{ github.workspace }}/.cache/sdl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Project-Holon/aletheia
+          ref: ${{ needs.meta.outputs.pin }}
+          token: ${{ secrets.ALETHEIA_TOKEN || github.token }}
+          path: aletheia
+      # Cached after the first good run, so a slow package mirror does not
+      # hold the job; the cache keys on the package list and version.
+      # tools/release_inputs.py: a package an earlier run built from the
+      # same inputs is taken from the cache and the build is skipped
+      - name: Fingerprint of this job's inputs
+        id: fp
+        shell: bash
+        run: $(command -v python3 || command -v python) tools/release_inputs.py linux --extra "${{ needs.meta.outputs.version }} ${{ needs.meta.outputs.pin }}" >> "$GITHUB_OUTPUT"
+      - name: A package built from the same inputs
+        id: reuse
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dist
+            build64/module/eidos_boot.wasm
+          key: release-linux-${{ steps.fp.outputs.hash }}
+      - name: Packages
+        if: steps.reuse.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        uses: awalsh128/cache-apt-pkgs-action@v1.4.3
+        with:
+          # SDL3 is built from its source release (tools/fetch_sdl.py): the
+          # runner's distribution has no SDL3 package.  These are the
+          # development files its video, audio and input back ends need.
+          packages: ninja-build gcc-multilib libgl1-mesa-dev libegl1-mesa-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libpulse-dev libasound2-dev libudev-dev libdbus-1-dev libibus-1.0-dev libfuse2 file
+          version: "1"
+      - uses: actions/cache@v4
+        if: steps.reuse.outputs.cache-hit != 'true'
+        with:
+          path: .cache
+          key: deps-linux-${{ hashFiles('tools/fetch_sdl.py', 'tools/fetch_wamr.py', 'tools/fetch_mbedtls.py', 'tools/fetch_wasm.py') }}
+      - name: Fetch SDL3, WAMR, Mbed TLS, the wasm toolchain (each is checked against a recorded SHA-256)
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/fetch_sdl.py --flavor mingw     # the module's SDL3 headers
+          python3 tools/fetch_sdl.py --flavor source --build --tag linux-x64
+          python3 tools/fetch_wamr.py
+          python3 tools/fetch_mbedtls.py
+          python3 tools/fetch_wasm.py
+      - name: Stand-ins for the few ROM bytes the sources include (docs/release.md)
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: python3 tools/package_release.py placeholders --aletheia-root aletheia
+      # The engine's tests in the reference configuration (32-bit pointers,
+      # cmake/ilp32-toolchain.cmake); the platform layer is left out, as
+      # there is no 32-bit SDL3 here.
+      - name: Configure the tests
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/ilp32-toolchain.cmake \
+            -DCMAKE_C_FLAGS="-m32 -O2 -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -fno-omit-frame-pointer" \
+            -DEIDOS_SDL=OFF \
+            -DALETHEIA_ROOT="$PWD/aletheia" \
+            -DBW_DATA_ROOT="$PWD/no-game-data/extract/data"
+      - name: Build the tests
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: cmake --build build
+      - name: Test (no ROM; tests that need one skip themselves)
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: ctest --test-dir build --output-on-failure -j 4
+      - name: Build the game
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/build64.py --build-dir build64 --release \
+            --aletheia-root "$PWD/aletheia" \
+            --data-root "$PWD/no-game-data/extract/data" \
+            --sdl3-prefix "$(python3 tools/fetch_sdl.py --locate source --tag linux-x64)" \
+            --relay "$EIDOS_DEFAULT_RELAY" \
+            --discord-app-id "$EIDOS_DISCORD_APP_ID"
+      - name: linuxdeploy (pinned, checked)
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          curl -sSL -o linuxdeploy "$LINUXDEPLOY_URL"
+          echo "$LINUXDEPLOY_SHA256  linuxdeploy" | sha256sum -c -
+          chmod +x linuxdeploy
+      - name: Package
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/package_release.py linux --build-dir build64/host --version "${{ needs.meta.outputs.version }}" --out dist --linuxdeploy "$PWD/linuxdeploy" --prism "$(python3 tools/fetch_prism.py linux)"
+      # keep the package for a later run with the same inputs
+      - name: Keep the package for a run that builds the same inputs
+        if: steps.reuse.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dist
+            build64/module/eidos_boot.wasm
+          key: release-linux-${{ steps.fp.outputs.hash }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-linux
+          path: dist/*.AppImage
+          if-no-files-found: error
+      # the game module, the same for every platform: the phones' jobs
+      # build their programs from it
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module
+          path: build64/module/eidos_boot.wasm
+          if-no-files-found: error
+
+  switch:
+    name: switch
+    needs: [meta, linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && (!inputs.only || inputs.only == 'all' || inputs.only == 'consoles') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      EIDOS_SDL_CACHE: ${{ github.workspace }}/.cache/sdl
+      EIDOS_WASM_CACHE: ${{ github.workspace }}/.cache/wasm
+    steps:
+      - uses: actions/checkout@v4
+      # tools/release_inputs.py: a package an earlier run built from the
+      # same inputs is taken from the cache and the build is skipped
+      - name: Fingerprint of this job's inputs
+        id: fp
+        shell: bash
+        run: $(command -v python3 || command -v python) tools/release_inputs.py switch --extra "${{ needs.meta.outputs.version }} ${{ needs.meta.outputs.pin }}" >> "$GITHUB_OUTPUT"
+      - name: A package built from the same inputs
+        id: reuse
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dist
+          key: release-switch-${{ steps.fp.outputs.hash }}
+      - uses: actions/download-artifact@v4
+        if: steps.reuse.outputs.cache-hit != 'true'
+        with:
+          name: module
+          path: module
+      - uses: actions/cache@v4
+        if: steps.reuse.outputs.cache-hit != 'true'
+        with:
+          path: .cache
+          key: deps-switch-${{ hashFiles('tools/fetch_sdl.py', 'tools/fetch_wasm.py') }}
+      - name: Packages
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: sudo apt-get install -y ninja-build
+      - name: Fetch SDL3's headers and the wasm toolchain (each is checked against a recorded SHA-256)
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/fetch_sdl.py --flavor mingw
+          python3 tools/fetch_wasm.py
+      - name: The game as C (wasm-opt, wasm2c, bounds checks) and its OpenGL imports
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          eval "$(python3 tools/fetch_wasm.py --locate | sed 's/^/export /')"
+          sdl=$(python3 tools/fetch_sdl.py --locate mingw)
+          echo "SDL3_INCLUDE=$sdl/include" >> "$GITHUB_ENV"
+          echo "WABT_ROOT=$WABT_ROOT" >> "$GITHUB_ENV"
+          cmake -S host -B build-switch -G Ninja \
+            -DEIDOS_WASM_MODULE="$PWD/module/eidos_boot.wasm" \
+            -DWABT_ROOT="$WABT_ROOT" -DWASM2C="$WASM2C" -DWASM_OPT="$WASM_OPT" \
+            -DSDL3_PREFIX="$sdl" -DEIDOS_HOST_BOUNDS_CHECKS=ON -DEIDOS_HOST_PARTS=96
+          ninja -C build-switch game.h gl_imports.c
+      - name: eidos.nro (devkitPro's devkitA64, libnx, SDL2)
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p out
+          docker run --rm -v "$PWD:$PWD" -w "$PWD" -e JOBS=4 \
+            -e EIDOS_VERSION="${{ needs.meta.outputs.version }}" \
+            devkitpro/devkita64:latest \
+            sh host/switch/build.sh "$PWD/build-switch" "$WABT_ROOT" "$SDL3_INCLUDE" "$PWD/out"
+      - name: Package
+        if: steps.reuse.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p dist stage/switch/eidos
+          cp out/eidos.nro GAMESPY-LICENSE.txt stage/switch/eidos/
+          (cd stage && zip -qr "../dist/eidos-nintendo-switch.zip" switch)
+          ls -l dist
+      # keep the package for a later run with the same inputs
+      - name: Keep the package for a run that builds the same inputs
+        if: steps.reuse.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dist
+          key: release-switch-${{ steps.fp.outputs.hash }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-switch
+          path: dist/*.zip
+          if-no-files-found: error
+
