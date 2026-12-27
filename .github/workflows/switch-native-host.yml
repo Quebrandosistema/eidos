@@ -90,9 +90,24 @@ jobs:
           PY
           git diff -- host > native-results/host-startup-diagnostics.patch
           cp host/switch/native_trace.h native-results/
+      - name: Select configured native renderer before WASI startup
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          changes = json.loads("{\"host/main.c\":[[\"    argv[n] = NULL;\",\"    /* Explicit Switch backend selection must reach WASI before module startup. */\\n    {\\n        FILE *driver_file = fopen(\\\"sdmc:/switch/eidos/native_driver.txt\\\", \\\"r\\\");\\n        char driver[32] = {0};\\n        const char *selection = NULL;\\n        if (driver_file) {\\n            if (fgets(driver, sizeof driver, driver_file)) {\\n                driver[strcspn(driver, \\\"\\\\r\\\\n\\\")] = 0;\\n                if (!strcmp(driver, \\\"deko3d\\\")) selection = \\\"gpu:deko3d\\\";\\n                else if (!strcmp(driver, \\\"vulkan\\\")) selection = \\\"gpu:vulkan\\\";\\n                else if (!strcmp(driver, \\\"opengl\\\")) selection = \\\"gl\\\";\\n            }\\n            fclose(driver_file);\\n        }\\n        if (selection) {\\n            int rc = setenv(\\\"EIDOS_RENDERER\\\", selection, 1);\\n            native_trace(\\\"early renderer override=%s result=%d\\\", selection, rc);\\n        } else {\\n            native_trace(\\\"early renderer override absent/invalid: preserving settings\\\");\\n        }\\n        const char *effective = getenv(\\\"EIDOS_RENDERER\\\");\\n        native_trace(\\\"module EIDOS_RENDERER=%s\\\", effective ? effective : \\\"(unset)\\\");\\n    }\\n    argv[n] = NULL;\"]],\"host/switch/native_gpu_bridge.h\":[[\"    flags &= ~SDL_WINDOW_RESIZABLE;\",\"    flags &= ~SDL_WINDOW_RESIZABLE;\\n    native_trace(\\\"window effective flags=%llx path=%s\\\", (unsigned long long)flags, (flags & (SDL_WINDOW_OPENGL | SDL_WINDOW_VULKAN | SDL_WINDOW_METAL)) ? \\\"API-specific\\\" : \\\"external GPU\\\");\"]],\"host/sdl.c\":[[\"    return handle_of(window);\",\"    u32 window_handle = handle_of(window);\\n    native_trace(\\\"window handle=%u\\\", window_handle);\\n    return window_handle;\"],[\"    (void)e;\\n    c = SDL_GL_CreateContext((SDL_Window *)handle_ptr(w));\",\"    (void)e;\\n    native_trace(\\\"GL context requested window=%u\\\", w);\\n    c = SDL_GL_CreateContext((SDL_Window *)handle_ptr(w));\\n    native_trace(\\\"GL context result=%p error=%s\\\", (void*)c, SDL_GetError());\"],[\"    return handle_of(SDL_CreateRenderer((SDL_Window *)handle_ptr(w), (const char *)M(name)));\",\"    native_trace(\\\"SDL renderer requested window=%u\\\", w);\\n    SDL_Renderer *r = SDL_CreateRenderer((SDL_Window *)handle_ptr(w), (const char *)M(name));\\n    native_trace(\\\"SDL renderer result=%p error=%s\\\", (void*)r, SDL_GetError());\\n    return handle_of(r);\"]]}")
+          for filename, replacements in changes.items():
+              p = Path(filename)
+              s = p.read_text()
+              for old, new in replacements:
+                  assert s.count(old) == 1, (filename, old, s.count(old))
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+          PY
+          git diff -- host > native-results/host-startup-diagnostics.patch
       - name: Compile shader variants and native SDL3
         run: |
-          docker run --rm -v "$PWD:$PWD" -w "$PWD" -e JOBS=4 -e WABT_ROOT="$WABT_ROOT" -e EIDOS_VERSION=0.3.0-diag devkitpro/devkita64:latest bash -eu -o pipefail -c '
+          docker run --rm -v "$PWD:$PWD" -w "$PWD" -e JOBS=4 -e WABT_ROOT="$WABT_ROOT" -e EIDOS_VERSION=0.3.0-diag5 devkitpro/devkita64:latest bash -eu -o pipefail -c '
             dkp-pacman -S --needed --noconfirm switch-dev switch-mesa
             apt-get update && apt-get install -y --no-install-recommends cmake ninja-build spirv-cross python3 pkg-config
             uam=$(command -v uam || find "$DEVKITPRO" -type f -name uam -print -quit)
@@ -122,6 +137,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: switch-native-host-diagnostic
+          name: switch-native-host-diagnostic-5
           path: native-results/
           if-no-files-found: error
